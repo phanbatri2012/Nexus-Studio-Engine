@@ -503,10 +503,14 @@ def parse_watch_video_metadata(
         exclusion_reason = "live_replay"
     elif not owner_channel_id:
         exclusion_reason = "owner_metadata_missing"
-    elif is_short or (duration_seconds and duration_seconds < LONG_FORM_MIN_SECONDS):
+    elif is_short:
         content_type = "short"
+        eligibility_status = "eligible"
+        exclusion_reason = ""
+    elif duration_seconds and duration_seconds < LONG_FORM_MIN_SECONDS:
+        content_type = "standard_short"
         eligibility_status = "excluded"
-        exclusion_reason = "duration_below_180_seconds"
+        exclusion_reason = "short_duration_non_short"
     elif duration_seconds >= LONG_FORM_MIN_SECONDS and owner_channel_id == expected_channel_id:
         content_type = "long_form"
         eligibility_status = "eligible"
@@ -538,6 +542,7 @@ def _classify_video_ids_with_proxy(
     source: str,
     limit: int,
     timeout_seconds: float,
+    content_format: str,
 ) -> list[dict]:
     items: list[dict] = []
     eligible_count = 0
@@ -571,7 +576,8 @@ def _classify_video_ids_with_proxy(
                     feed_item=feed_by_id.get(video_id),
                 )
         items.append(item)
-        if item["eligibility_status"] == "eligible":
+        expected_type = "short" if content_format == "shorts" else "long_form"
+        if item["eligibility_status"] == "eligible" and item.get("content_type") == expected_type:
             eligible_count += 1
             if eligible_count >= max(1, int(limit)):
                 break
@@ -586,12 +592,14 @@ async def _discover_with_gpm(
     known_by_id: dict[str, dict],
     limit: int,
     timeout_seconds: float,
+    content_format: str,
 ) -> list[dict]:
     if not str(gpm_profile_id or "").strip():
         raise CompetitorSourceUnavailable(
             "gpm_browser", "Kênh đích chưa có GPM profile cho Radar fallback."
         )
-    target_url = f"https://www.youtube.com/channel/{channel_id}/videos"
+    channel_tab = "shorts" if content_format == "shorts" else "videos"
+    target_url = f"https://www.youtube.com/channel/{channel_id}/{channel_tab}"
     async with channel_scanner_service.channel_browser_session(
         gpm_profile_id,
         target_url=target_url,
@@ -604,7 +612,7 @@ async def _discover_with_gpm(
                 wait_until="domcontentloaded",
                 timeout=int(timeout_seconds * 1000),
             )
-            await page.wait_for_timeout(800)
+            await hb.async_human_pause(0.8, 1.9)
             ids = extract_channel_video_ids((await page.content()).encode(), channel_id)
             if not ids:
                 raise CompetitorSourceUnavailable(
@@ -622,6 +630,7 @@ async def _discover_with_gpm(
                         feed_item=feed_by_id.get(video_id),
                     )
                 else:
+                    await hb.async_human_pause(0.7, 2.0)
                     response = await context.request.get(
                         f"https://www.youtube.com/watch?v={video_id}",
                         timeout=int(timeout_seconds * 1000),
@@ -641,7 +650,8 @@ async def _discover_with_gpm(
                             feed_item=feed_by_id.get(video_id),
                         )
                 items.append(item)
-                if item["eligibility_status"] == "eligible":
+                expected_type = "short" if content_format == "shorts" else "long_form"
+                if item["eligibility_status"] == "eligible" and item.get("content_type") == expected_type:
                     eligible_count += 1
                     if eligible_count >= max(1, int(limit)):
                         break
@@ -650,7 +660,7 @@ async def _discover_with_gpm(
             await page.close()
 
 
-def discover_long_form_videos(
+def discover_videos(
     channel_id: str,
     raw_proxy: str,
     gpm_profile_id: str,
@@ -659,8 +669,11 @@ def discover_long_form_videos(
     timeout_seconds: float = 30.0,
     use_rss: bool = True,
     known_videos: Iterable[dict] = (),
+    content_format: str = "long",
 ) -> dict[str, Any]:
-    """Discover standard long-form uploads with isolated automatic fallbacks."""
+    """Discover uploads for one rule format with isolated automatic fallbacks."""
+    if content_format not in {"long", "shorts"}:
+        raise CompetitorRadarError("Format Radar không hợp lệ.")
     clean_channel_id = str(channel_id or "").strip()
     if not CHANNEL_ID_PATTERN.fullmatch(clean_channel_id):
         raise CompetitorRadarError("Channel ID đối thủ không hợp lệ.")
@@ -691,9 +704,10 @@ def discover_long_form_videos(
     proxy_error = ""
     try:
         opener = create_proxy_opener(raw_proxy, require_proxy=True)
+        channel_tab = "shorts" if content_format == "shorts" else "videos"
         channel_page = _read_proxied_page(
             opener,
-            f"https://www.youtube.com/channel/{clean_channel_id}/videos",
+            f"https://www.youtube.com/channel/{clean_channel_id}/{channel_tab}",
             timeout_seconds=timeout_seconds,
             max_bytes=MAX_CHANNEL_PAGE_BYTES,
         )
@@ -707,6 +721,7 @@ def discover_long_form_videos(
             source="rss" if feed_items else "proxy_html",
             limit=limit,
             timeout_seconds=timeout_seconds,
+            content_format=content_format,
         )
         if items and any(
             item["eligibility_status"] != "metadata_pending" for item in items
@@ -734,12 +749,13 @@ def discover_long_form_videos(
                 known_by_id=known_by_id,
                 limit=limit,
                 timeout_seconds=timeout_seconds,
+                content_format=content_format,
             )
         )
     except Exception as exc:
         raise CompetitorSourceUnavailable(
             "gpm_browser",
-            "Radar không thể đọc video dài qua RSS, Proxy HTML hoặc GPM. "
+            "Radar không thể đọc video đúng format qua RSS, Proxy HTML hoặc GPM. "
             f"RSS: {rss_error or 'không có dữ liệu'}; "
             f"Proxy HTML: {proxy_error or 'không có dữ liệu'}; "
             f"GPM: {type(exc).__name__}.",
@@ -749,7 +765,7 @@ def discover_long_form_videos(
     ):
         raise CompetitorSourceUnavailable(
             "gpm_browser",
-            "Radar không thể xác minh metadata video dài qua GPM; rule sẽ tự thử lại.",
+            "Radar không thể xác minh metadata video đúng format qua GPM; rule sẽ tự thử lại.",
         )
     return {
         "items": items,
@@ -757,6 +773,29 @@ def discover_long_form_videos(
         "rss_error": rss_error,
         "fallback_error": proxy_error,
     }
+
+
+def discover_long_form_videos(
+    channel_id: str,
+    raw_proxy: str,
+    gpm_profile_id: str,
+    *,
+    limit: int = BASELINE_VIDEO_COUNT,
+    timeout_seconds: float = 30.0,
+    use_rss: bool = True,
+    known_videos: Iterable[dict] = (),
+) -> dict[str, Any]:
+    """Backward-compatible long-form discovery wrapper."""
+    return discover_videos(
+        channel_id,
+        raw_proxy,
+        gpm_profile_id,
+        limit=limit,
+        timeout_seconds=timeout_seconds,
+        use_rss=use_rss,
+        known_videos=known_videos,
+        content_format="long",
+    )
 
 
 def parse_utc(value: str | dt.datetime | None) -> dt.datetime | None:

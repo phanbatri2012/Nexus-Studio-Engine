@@ -43,6 +43,12 @@ export const ROUTE_REGISTRY = {
     aliases: ['/competitors', '/competitor-radar', '/radar-doi-thu'],
     title: 'Competitor Radar'
   },
+  nicheResearch: {
+    id: 'nicheResearch',
+    canonicalPath: '/niche-research',
+    aliases: ['/niche-research', '/youtube-niche', '/nghien-cuu-ngach'],
+    title: 'Niche Research'
+  },
   trustbuilder: {
     id: 'trustbuilder',
     canonicalPath: '/trust-builder',

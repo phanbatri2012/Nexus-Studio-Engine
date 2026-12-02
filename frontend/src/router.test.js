@@ -9,9 +9,9 @@ import {
   stringifyQueryParams
 } from './router.js'
 
-test('registers all 16 primary modules in ROUTE_REGISTRY', () => {
+test('registers all 17 primary modules in ROUTE_REGISTRY', () => {
   const expectedKeys = [
-    'dashboard', 'jobs', 'competitors', 'comments', 'channels', 'trustbuilder', 'crossposter',
+    'dashboard', 'jobs', 'competitors', 'nicheResearch', 'comments', 'channels', 'trustbuilder', 'crossposter',
     'shortvideo', 'fetcher', 'downloader', 'fullmovie', 'autologin', 'flowlogin', 'tts', 'muse', 'settings'
   ]
   for (const key of expectedKeys) {
@@ -38,13 +38,14 @@ test('parses query strings and formats them back reliably', () => {
   assert.equal(formatted, '?status=failed&limit=10')
 })
 
-test('parses primary routes across all 16 menus correctly', () => {
+test('parses primary routes across all 17 menus correctly', () => {
   const expectedMappings = [
     { url: '/', viewId: 'dashboard' },
     { url: '/dashboard', viewId: 'dashboard' },
     { url: '/jobs', viewId: 'jobs' },
     { url: '/job-center', viewId: 'jobs' },
     { url: '/competitors', viewId: 'competitors' },
+    { url: '/niche-research', viewId: 'nicheResearch' },
     { url: '/comments', viewId: 'comments' },
     { url: '/youtube-comments', viewId: 'comments' },
     { url: '/channels', viewId: 'channels' },

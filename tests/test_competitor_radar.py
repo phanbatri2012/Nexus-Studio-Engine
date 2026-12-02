@@ -84,6 +84,8 @@ class TestCompetitorRadarPersistence(unittest.TestCase):
             }.issubset(tables)
         )
         self.assertIn("guest_voice_pool", rule_columns)
+        self.assertIn("content_format", rule_columns)
+        self.assertIn("dispatch_mode", rule_columns)
         self.assertTrue(
             {
                 "scan_strategy",
@@ -114,6 +116,38 @@ class TestCompetitorRadarPersistence(unittest.TestCase):
                 assignment_columns
             )
         )
+
+    def test_legacy_rule_migration_preserves_id_and_defaults(self):
+        rule = self._rule("legacy-prompt")
+        with sqlite3.connect(self.db_path) as conn:
+            current_sql = conn.execute(
+                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'competitor_watch_rules'"
+            ).fetchone()[0]
+            legacy_sql = current_sql.replace(
+                "CREATE TABLE competitor_watch_rules", "CREATE TABLE competitor_watch_rules_legacy"
+            ).replace(
+                "content_format TEXT NOT NULL DEFAULT 'long',", ""
+            ).replace(
+                "dispatch_mode TEXT NOT NULL DEFAULT 'production',", ""
+            ).replace(
+                "UNIQUE(prompt_version, competitor_channel_id, content_format)",
+                "UNIQUE(prompt_version, competitor_channel_id)",
+            )
+            conn.execute(legacy_sql)
+            legacy_columns = [
+                row[1] for row in conn.execute("PRAGMA table_info(competitor_watch_rules_legacy)")
+            ]
+            column_sql = ", ".join(legacy_columns)
+            conn.execute(
+                f"INSERT INTO competitor_watch_rules_legacy ({column_sql}) SELECT {column_sql} FROM competitor_watch_rules"
+            )
+            conn.execute("DROP TABLE competitor_watch_rules")
+            conn.execute("ALTER TABLE competitor_watch_rules_legacy RENAME TO competitor_watch_rules")
+        db.init_db()
+        migrated = db.get_competitor_watch_rule(rule["id"])
+        self.assertEqual(migrated["id"], rule["id"])
+        self.assertEqual(migrated["content_format"], "long")
+        self.assertEqual(migrated["dispatch_mode"], "production")
 
     def test_rule_persists_guest_voice_pool(self):
         rule = self._rule("prompt-with-pool")
@@ -494,6 +528,90 @@ class TestCompetitorRadarPersistence(unittest.TestCase):
             {"eligible", "excluded", "metadata_pending"},
         )
 
+    def test_monitor_only_records_source_without_reserving_or_enqueuing(self):
+        rule = db.create_competitor_watch_rule(
+            competitor_channel_id=self.competitor["id"],
+            prompt_version="prompt-monitor-only",
+            target_youtube_channel_id=self.target_channel_id,
+            status="enabled",
+            content_format="long",
+            dispatch_mode="monitor_only",
+        )
+        db.update_competitor_watch_rule(rule["id"], baseline_complete=True)
+        job = db.create_system_job(
+            job_id="scan-monitor-only",
+            job_type="competitor_scan",
+            title="Monitor-only scan",
+            payload={"rule_id": rule["id"], "automatic": True},
+            prompt_version="prompt-monitor-only",
+        )
+        discovery = {
+            "scan_source": "proxy_html",
+            "rss_error": "",
+            "items": [{
+                "youtube_video_id": "monitorvid1",
+                "url": "https://www.youtube.com/watch?v=monitorvid1",
+                "title": "Observed only",
+                "published_at": "2026-10-17T08:00:00+00:00",
+                "updated_at": "",
+                "published_at_confidence": "exact",
+                "content_type": "long_form",
+                "duration_seconds": 600,
+                "eligibility_status": "eligible",
+                "exclusion_reason": "",
+                "discovery_source": "proxy_html",
+                "metadata_checked_at": "2026-10-17T09:00:00+00:00",
+            }],
+        }
+        with patch.object(
+            main.db,
+            "get_youtube_channel",
+            return_value={
+                "id": self.target_channel_id,
+                "gpm_profile_id": "profile-1",
+                "gpm_proxy_info": "http://127.0.0.1:8080",
+            },
+        ), patch.object(main, "_competitor_rule_preflight") as preflight, patch.object(
+            main.competitor_radar, "discover_long_form_videos", return_value=discovery
+        ), patch.object(
+            main.competitor_radar, "next_scan_at", return_value="2026-10-17T09:20:00+00:00"
+        ), patch.object(main, "_enqueue_video_request") as enqueue:
+            main._execute_competitor_scan_job(job)
+
+        preflight.assert_not_called()
+        enqueue.assert_not_called()
+        sources = db.list_competitor_source_videos(self.competitor["id"])
+        self.assertTrue(any(item["youtube_video_id"] == "monitorvid1" for item in sources))
+        self.assertEqual(db.list_competitor_dispatches(rule_id=rule["id"]), [])
+
+    def test_monitor_only_requires_explicit_confirmation_for_production(self):
+        rule = db.create_competitor_watch_rule(
+            competitor_channel_id=self.competitor["id"],
+            prompt_version="prompt-confirm-production",
+            target_youtube_channel_id=self.target_channel_id,
+            status="enabled",
+            content_format="long",
+            dispatch_mode="monitor_only",
+        )
+        with self.assertRaises(HTTPException) as caught:
+            main.update_competitor_rule(
+                rule["id"],
+                main.CompetitorWatchRuleUpdate(dispatch_mode="production"),
+            )
+        self.assertEqual(caught.exception.status_code, 409)
+
+        with patch.object(
+            main.db, "get_youtube_channel", return_value={"id": self.target_channel_id}
+        ), patch.object(main, "_competitor_rule_preflight") as preflight:
+            updated = main.update_competitor_rule(
+                rule["id"],
+                main.CompetitorWatchRuleUpdate(
+                    dispatch_mode="production", confirm_production=True
+                ),
+            )
+        preflight.assert_called_once()
+        self.assertEqual(updated["dispatch_mode"], "production")
+
     def test_deleting_rule_cascades_its_dispatches(self):
         rule = self._rule("prompt-delete")
         source, _created = db.upsert_competitor_source_video(
@@ -565,7 +683,10 @@ class TestCompetitorRadarScheduling(unittest.TestCase):
         self.assertEqual(eligible["eligibility_status"], "eligible")
         self.assertEqual(eligible["content_type"], "long_form")
         self.assertEqual(too_short["eligibility_status"], "excluded")
-        self.assertEqual(flagged_short["eligibility_status"], "excluded")
+        self.assertEqual(flagged_short["eligibility_status"], "eligible")
+        self.assertEqual(flagged_short["content_type"], "short")
+        self.assertEqual(too_short["content_type"], "standard_short")
+        self.assertEqual(too_short["exclusion_reason"], "short_duration_non_short")
 
     def test_live_and_live_replay_are_excluded(self):
         live = competitor_radar.parse_watch_video_metadata(

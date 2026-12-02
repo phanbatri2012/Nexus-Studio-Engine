@@ -30,6 +30,7 @@ TTS_V2_BACKUP_SUFFIX = ".pre_tts_v2.bak"
 NULLABLE_PUBLICATION_CHANNEL_BACKUP_SUFFIX = ".pre_nullable_publication_channel.bak"
 TRUST_READINESS_V1_MIGRATION = "trust_readiness_v1"
 TRUST_AUTOMATION_RESTORE_V1_MIGRATION = "trust_automation_restore_v1"
+NICHE_LEGACY_REMOVAL_V1_MIGRATION = "niche_legacy_removal_v1"
 
 VIDEO_STATUS_ACTIVE = "active"
 VIDEO_STATUS_ERROR = "error"
@@ -1678,11 +1679,13 @@ def init_db():
             rss_retry_after TEXT DEFAULT '',
             fallback_failure_count INTEGER NOT NULL DEFAULT 0,
             last_fallback_at TEXT DEFAULT '',
+            content_format TEXT NOT NULL DEFAULT 'long',
+            dispatch_mode TEXT NOT NULL DEFAULT 'production',
             created_at TEXT NOT NULL,
             updated_at TEXT NOT NULL,
             FOREIGN KEY(competitor_channel_id) REFERENCES competitor_channels(id) ON DELETE CASCADE,
             FOREIGN KEY(target_youtube_channel_id) REFERENCES youtube_channels(id) ON DELETE RESTRICT,
-            UNIQUE(prompt_version, competitor_channel_id)
+            UNIQUE(prompt_version, competitor_channel_id, content_format)
         )
     """)
     try:
@@ -1699,15 +1702,303 @@ def init_db():
         "rss_retry_after TEXT DEFAULT ''",
         "fallback_failure_count INTEGER NOT NULL DEFAULT 0",
         "last_fallback_at TEXT DEFAULT ''",
+        "content_format TEXT NOT NULL DEFAULT 'long'",
+        "dispatch_mode TEXT NOT NULL DEFAULT 'production'",
     ):
         try:
             c.execute(f"ALTER TABLE competitor_watch_rules ADD COLUMN {column_sql}")
         except sqlite3.OperationalError:
             pass
+    legacy_rule_sql = c.execute(
+        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'competitor_watch_rules'"
+    ).fetchone()
+    if legacy_rule_sql and "UNIQUE(prompt_version, competitor_channel_id)" in str(legacy_rule_sql[0] or ""):
+        c.execute("DROP TABLE IF EXISTS competitor_watch_rules_v2")
+        c.execute("""
+            CREATE TABLE competitor_watch_rules_v2 (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                competitor_channel_id INTEGER NOT NULL,
+                prompt_version TEXT NOT NULL,
+                target_youtube_channel_id INTEGER NOT NULL,
+                status TEXT NOT NULL DEFAULT 'paused',
+                publication_mode TEXT NOT NULL DEFAULT 'inherit',
+                window_mode TEXT NOT NULL DEFAULT 'learned',
+                guest_voice_pool TEXT NOT NULL DEFAULT '',
+                manual_windows_json TEXT NOT NULL DEFAULT '[]',
+                baseline_complete INTEGER NOT NULL DEFAULT 0,
+                baseline_video_count INTEGER NOT NULL DEFAULT 0,
+                last_scan_at TEXT DEFAULT '',
+                last_success_at TEXT DEFAULT '',
+                next_scan_at TEXT DEFAULT '',
+                error_count INTEGER NOT NULL DEFAULT 0,
+                last_error TEXT DEFAULT '',
+                scan_strategy TEXT NOT NULL DEFAULT 'auto',
+                last_scan_source TEXT DEFAULT '',
+                rss_failure_count INTEGER NOT NULL DEFAULT 0,
+                rss_retry_after TEXT DEFAULT '',
+                fallback_failure_count INTEGER NOT NULL DEFAULT 0,
+                last_fallback_at TEXT DEFAULT '',
+                content_format TEXT NOT NULL DEFAULT 'long',
+                dispatch_mode TEXT NOT NULL DEFAULT 'production',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                FOREIGN KEY(competitor_channel_id) REFERENCES competitor_channels(id) ON DELETE CASCADE,
+                FOREIGN KEY(target_youtube_channel_id) REFERENCES youtube_channels(id) ON DELETE RESTRICT,
+                UNIQUE(prompt_version, competitor_channel_id, content_format)
+            )
+        """)
+        c.execute("""
+            INSERT INTO competitor_watch_rules_v2 (
+                id, competitor_channel_id, prompt_version, target_youtube_channel_id,
+                status, publication_mode, window_mode, guest_voice_pool,
+                manual_windows_json, baseline_complete, baseline_video_count,
+                last_scan_at, last_success_at, next_scan_at, error_count, last_error,
+                scan_strategy, last_scan_source, rss_failure_count, rss_retry_after,
+                fallback_failure_count, last_fallback_at, content_format, dispatch_mode,
+                created_at, updated_at
+            )
+            SELECT id, competitor_channel_id, prompt_version, target_youtube_channel_id,
+                   status, publication_mode, window_mode, guest_voice_pool,
+                   manual_windows_json, baseline_complete, baseline_video_count,
+                   last_scan_at, last_success_at, next_scan_at, error_count, last_error,
+                   scan_strategy, last_scan_source, rss_failure_count, rss_retry_after,
+                   fallback_failure_count, last_fallback_at,
+                   COALESCE(content_format, 'long'), COALESCE(dispatch_mode, 'production'),
+                   created_at, updated_at
+            FROM competitor_watch_rules
+        """)
+        c.execute("DROP TABLE competitor_watch_rules")
+        c.execute("ALTER TABLE competitor_watch_rules_v2 RENAME TO competitor_watch_rules")
     c.execute(
         'CREATE INDEX IF NOT EXISTS idx_competitor_rules_due '
         'ON competitor_watch_rules(status, next_scan_at)'
     )
+    now_niche = utc_now()
+    c.execute("""
+        CREATE TABLE IF NOT EXISTS niche_v2_settings (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            analytics_approved INTEGER NOT NULL DEFAULT 0,
+            audit_reference TEXT NOT NULL DEFAULT '',
+            confirmed_at TEXT NOT NULL DEFAULT '',
+            ai_labels_enabled INTEGER NOT NULL DEFAULT 1,
+            default_region_code TEXT NOT NULL DEFAULT 'VN',
+            default_language_code TEXT NOT NULL DEFAULT 'vi',
+            default_market_timezone TEXT NOT NULL DEFAULT 'Asia/Ho_Chi_Minh',
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        )
+    """)
+    c.execute(
+        "INSERT OR IGNORE INTO niche_v2_settings (id, created_at, updated_at) VALUES (1, ?, ?)",
+        (now_niche, now_niche),
+    )
+    c.execute("""
+        CREATE TABLE IF NOT EXISTS niche_v2_scans (
+            id TEXT PRIMARY KEY,
+            job_id TEXT NOT NULL UNIQUE,
+            channel_id INTEGER NOT NULL,
+            mode TEXT NOT NULL,
+            region_code TEXT NOT NULL DEFAULT 'VN',
+            language_code TEXT NOT NULL DEFAULT 'vi',
+            market_timezone TEXT NOT NULL DEFAULT 'Asia/Ho_Chi_Minh',
+            formats_json TEXT NOT NULL DEFAULT '[]',
+            seeds_json TEXT NOT NULL DEFAULT '[]',
+            published_within_days INTEGER NOT NULL DEFAULT 120,
+            new_channel_max_age_days INTEGER NOT NULL DEFAULT 365,
+            small_channel_max_subscribers INTEGER NOT NULL DEFAULT 100000,
+            analytics_mode TEXT NOT NULL DEFAULT 'basic',
+            formula_version TEXT NOT NULL DEFAULT 'niche-opportunity-v1',
+            status TEXT NOT NULL DEFAULT 'queued',
+            stage TEXT NOT NULL DEFAULT 'preflight',
+            progress INTEGER NOT NULL DEFAULT 0,
+            source_status_json TEXT NOT NULL DEFAULT '{}',
+            call_ledger_json TEXT NOT NULL DEFAULT '{}',
+            checkpoint_json TEXT NOT NULL DEFAULT '{}',
+            error TEXT NOT NULL DEFAULT '',
+            cancel_requested INTEGER NOT NULL DEFAULT 0,
+            quota_reserved INTEGER NOT NULL DEFAULT 0,
+            quota_spent INTEGER NOT NULL DEFAULT 0,
+            quota_credential_key TEXT NOT NULL DEFAULT '',
+            failure_code TEXT NOT NULL DEFAULT '',
+            failure_retryable INTEGER NOT NULL DEFAULT 0,
+            started_at TEXT NOT NULL DEFAULT '',
+            finished_at TEXT NOT NULL DEFAULT '',
+            expires_at TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            FOREIGN KEY(channel_id) REFERENCES youtube_channels(id) ON DELETE RESTRICT
+        )
+    """)
+    for column_definition in (
+        "quota_credential_key TEXT NOT NULL DEFAULT ''",
+        "failure_code TEXT NOT NULL DEFAULT ''",
+        "failure_retryable INTEGER NOT NULL DEFAULT 0",
+    ):
+        try:
+            c.execute(f"ALTER TABLE niche_v2_scans ADD COLUMN {column_definition}")
+        except sqlite3.OperationalError as exc:
+            if "duplicate column name" not in str(exc).lower():
+                raise
+    c.execute(
+        "CREATE INDEX IF NOT EXISTS idx_niche_v2_scans_status "
+        "ON niche_v2_scans(status, updated_at DESC)"
+    )
+    c.execute("""
+        CREATE TABLE IF NOT EXISTS niche_v2_sources (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            scan_id TEXT NOT NULL,
+            source_type TEXT NOT NULL,
+            source_key TEXT NOT NULL DEFAULT '',
+            status TEXT NOT NULL DEFAULT 'complete',
+            payload_json TEXT NOT NULL DEFAULT '{}',
+            captured_at TEXT NOT NULL,
+            expires_at TEXT NOT NULL,
+            FOREIGN KEY(scan_id) REFERENCES niche_v2_scans(id) ON DELETE CASCADE
+        )
+    """)
+    c.execute("CREATE INDEX IF NOT EXISTS idx_niche_v2_sources_scan ON niche_v2_sources(scan_id)")
+    c.execute("""
+        CREATE TABLE IF NOT EXISTS niche_v2_channels (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            scan_id TEXT NOT NULL,
+            youtube_channel_id TEXT NOT NULL,
+            content_format TEXT NOT NULL,
+            title TEXT NOT NULL DEFAULT '',
+            created_at_youtube TEXT NOT NULL DEFAULT '',
+            subscriber_count INTEGER,
+            hidden_subscriber_count INTEGER NOT NULL DEFAULT 0,
+            source TEXT NOT NULL DEFAULT '',
+            payload_json TEXT NOT NULL DEFAULT '{}',
+            captured_at TEXT NOT NULL,
+            expires_at TEXT NOT NULL,
+            FOREIGN KEY(scan_id) REFERENCES niche_v2_scans(id) ON DELETE CASCADE,
+            UNIQUE(scan_id, youtube_channel_id, content_format)
+        )
+    """)
+    c.execute("CREATE INDEX IF NOT EXISTS idx_niche_v2_channels_scan ON niche_v2_channels(scan_id)")
+    c.execute("""
+        CREATE TABLE IF NOT EXISTS niche_v2_videos (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            scan_id TEXT NOT NULL,
+            video_id TEXT NOT NULL,
+            youtube_channel_id TEXT NOT NULL,
+            title TEXT NOT NULL DEFAULT '',
+            url TEXT NOT NULL DEFAULT '',
+            content_format TEXT NOT NULL DEFAULT 'unknown',
+            format_confidence TEXT NOT NULL DEFAULT 'unknown',
+            view_count INTEGER NOT NULL DEFAULT 0,
+            published_at TEXT NOT NULL DEFAULT '',
+            category_id TEXT NOT NULL DEFAULT '',
+            language_code TEXT NOT NULL DEFAULT '',
+            source TEXT NOT NULL DEFAULT '',
+            payload_json TEXT NOT NULL DEFAULT '{}',
+            captured_at TEXT NOT NULL,
+            expires_at TEXT NOT NULL,
+            FOREIGN KEY(scan_id) REFERENCES niche_v2_scans(id) ON DELETE CASCADE,
+            UNIQUE(scan_id, video_id, content_format)
+        )
+    """)
+    c.execute("CREATE INDEX IF NOT EXISTS idx_niche_v2_videos_scan ON niche_v2_videos(scan_id, content_format)")
+    c.execute("CREATE INDEX IF NOT EXISTS idx_niche_v2_videos_expiry ON niche_v2_videos(expires_at)")
+    c.execute("""
+        CREATE TABLE IF NOT EXISTS niche_v2_opportunities (
+            id TEXT PRIMARY KEY,
+            scan_id TEXT NOT NULL,
+            topic_key TEXT NOT NULL,
+            label TEXT NOT NULL,
+            summary TEXT NOT NULL DEFAULT '',
+            content_format TEXT NOT NULL,
+            grouping_source TEXT NOT NULL DEFAULT '',
+            score REAL,
+            raw_score REAL,
+            band TEXT NOT NULL DEFAULT '',
+            confidence REAL NOT NULL DEFAULT 0,
+            trend TEXT NOT NULL DEFAULT '',
+            score_hidden_reason TEXT NOT NULL DEFAULT '',
+            breakdown_json TEXT NOT NULL DEFAULT '{}',
+            sample_video_count INTEGER NOT NULL DEFAULT 0,
+            sample_channel_count INTEGER NOT NULL DEFAULT 0,
+            shortlisted INTEGER NOT NULL DEFAULT 0,
+            user_label TEXT NOT NULL DEFAULT '',
+            notes TEXT NOT NULL DEFAULT '',
+            handoff_json TEXT NOT NULL DEFAULT '{}',
+            captured_at TEXT NOT NULL,
+            expires_at TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            FOREIGN KEY(scan_id) REFERENCES niche_v2_scans(id) ON DELETE CASCADE,
+            UNIQUE(scan_id, topic_key, content_format)
+        )
+    """)
+    c.execute(
+        "CREATE INDEX IF NOT EXISTS idx_niche_v2_opportunities_scan "
+        "ON niche_v2_opportunities(scan_id, content_format, score DESC)"
+    )
+    c.execute("""
+        CREATE TABLE IF NOT EXISTS niche_v2_evidence (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            opportunity_id TEXT NOT NULL,
+            source TEXT NOT NULL,
+            evidence_type TEXT NOT NULL,
+            video_id TEXT NOT NULL DEFAULT '',
+            channel_id TEXT NOT NULL DEFAULT '',
+            title TEXT NOT NULL DEFAULT '',
+            url TEXT NOT NULL DEFAULT '',
+            payload_json TEXT NOT NULL DEFAULT '{}',
+            captured_at TEXT NOT NULL,
+            expires_at TEXT NOT NULL,
+            FOREIGN KEY(opportunity_id) REFERENCES niche_v2_opportunities(id) ON DELETE CASCADE
+        )
+    """)
+    c.execute("CREATE INDEX IF NOT EXISTS idx_niche_v2_evidence_opportunity ON niche_v2_evidence(opportunity_id)")
+    c.execute("CREATE INDEX IF NOT EXISTS idx_niche_v2_evidence_expiry ON niche_v2_evidence(expires_at)")
+    c.execute("""
+        CREATE TABLE IF NOT EXISTS niche_v2_watchlists (
+            id TEXT PRIMARY KEY,
+            opportunity_id TEXT NOT NULL DEFAULT '',
+            topic_key TEXT NOT NULL,
+            label TEXT NOT NULL,
+            content_format TEXT NOT NULL,
+            region_code TEXT NOT NULL DEFAULT 'VN',
+            language_code TEXT NOT NULL DEFAULT 'vi',
+            user_label TEXT NOT NULL DEFAULT '',
+            notes TEXT NOT NULL DEFAULT '',
+            last_refresh_scan_id TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            UNIQUE(topic_key, content_format, region_code, language_code)
+        )
+    """)
+    c.execute("""
+        CREATE TABLE IF NOT EXISTS niche_v2_quota_ledger (
+            period_key TEXT NOT NULL,
+            channel_id INTEGER NOT NULL,
+            used_units INTEGER NOT NULL DEFAULT 0,
+            reserved_units INTEGER NOT NULL DEFAULT 0,
+            updated_at TEXT NOT NULL,
+            PRIMARY KEY(period_key, channel_id)
+        )
+    """)
+    c.execute("""
+        CREATE TABLE IF NOT EXISTS niche_v2_credential_quota_ledger (
+            period_key TEXT NOT NULL,
+            credential_key TEXT NOT NULL,
+            used_units INTEGER NOT NULL DEFAULT 0,
+            reserved_units INTEGER NOT NULL DEFAULT 0,
+            updated_at TEXT NOT NULL,
+            PRIMARY KEY(period_key, credential_key)
+        )
+    """)
+    c.execute("""
+        CREATE TABLE IF NOT EXISTS niche_v2_api_cache (
+            cache_key TEXT PRIMARY KEY,
+            endpoint TEXT NOT NULL,
+            response_json TEXT NOT NULL,
+            captured_at TEXT NOT NULL,
+            expires_at TEXT NOT NULL
+        )
+    """)
+    c.execute("CREATE INDEX IF NOT EXISTS idx_niche_v2_cache_expiry ON niche_v2_api_cache(expires_at)")
     c.execute("""
         CREATE TABLE IF NOT EXISTS competitor_source_videos (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -2071,10 +2362,66 @@ def init_db():
     _migrate_fb_crossposter_meta_state(conn)
     _migrate_channel_schedule_reservations_partial_unique(conn)
     _migrate_channel_publication_slots_15m_grid(conn)
+    _remove_legacy_niche_research_schema(conn)
     _remove_orphan_video_dependencies(conn)
     _clean_existing_scripts_with_sanitizer(conn)
     conn.commit()
     conn.close()
+
+
+def _remove_legacy_niche_research_schema(conn: sqlite3.Connection) -> None:
+    """Drop the retired Niche Research schema without silently deleting history."""
+    applied = conn.execute(
+        "SELECT 1 FROM schema_migrations WHERE name = ?",
+        (NICHE_LEGACY_REMOVAL_V1_MIGRATION,),
+    ).fetchone()
+    if applied:
+        return
+
+    data_tables = (
+        "niche_research_sessions",
+        "niche_research_candidates",
+        "niche_research_evidence",
+        "niche_research_channel_snapshots",
+    )
+    blockers: dict[str, int] = {}
+    for table_name in data_tables:
+        exists = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
+            (table_name,),
+        ).fetchone()
+        if not exists:
+            continue
+        row_count = int(conn.execute(f'SELECT COUNT(*) FROM "{table_name}"').fetchone()[0])
+        if row_count:
+            blockers[table_name] = row_count
+
+    legacy_jobs = int(
+        conn.execute(
+            "SELECT COUNT(*) FROM system_jobs WHERE job_type = 'niche_research'"
+        ).fetchone()[0]
+    )
+    if legacy_jobs:
+        blockers["system_jobs:niche_research"] = legacy_jobs
+    if blockers:
+        summary = ", ".join(f"{name}={count}" for name, count in sorted(blockers.items()))
+        raise RuntimeError(
+            "Không thể xóa Niche Research legacy vì vẫn còn dữ liệu cần bảo toàn: "
+            f"{summary}"
+        )
+
+    for table_name in (
+        "niche_research_evidence",
+        "niche_research_channel_snapshots",
+        "niche_research_candidates",
+        "niche_research_sessions",
+        "niche_research_settings",
+    ):
+        conn.execute(f'DROP TABLE IF EXISTS "{table_name}"')
+    conn.execute(
+        "INSERT INTO schema_migrations (name, applied_at) VALUES (?, ?)",
+        (NICHE_LEGACY_REMOVAL_V1_MIGRATION, utc_now()),
+    )
 
 
 def _migrate_channel_publication_slots_15m_grid(conn: sqlite3.Connection) -> None:
@@ -10615,38 +10962,48 @@ def create_competitor_watch_rule(
     window_mode: str = "learned",
     guest_voice_pool: str = "",
     manual_windows: list[dict] | None = None,
+    content_format: str = "long",
+    dispatch_mode: str = "production",
 ) -> dict:
     now = utc_now()
     conn = sqlite3.connect(str(DB_PATH), timeout=30)
     conn.row_factory = sqlite3.Row
-    cursor = conn.execute(
-        """
-        INSERT INTO competitor_watch_rules (
-            competitor_channel_id, prompt_version, target_youtube_channel_id,
-            status, publication_mode, window_mode, guest_voice_pool,
-            manual_windows_json, next_scan_at, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        """,
-        (
-            competitor_channel_id,
-            prompt_version,
-            target_youtube_channel_id,
-            status,
-            publication_mode,
-            window_mode,
-            guest_voice_pool,
-            json.dumps(manual_windows or [], ensure_ascii=False),
-            now if status == "enabled" else "",
-            now,
-            now,
-        ),
-    )
-    conn.commit()
-    row = conn.execute(
-        "SELECT * FROM competitor_watch_rules WHERE id = ?", (cursor.lastrowid,)
-    ).fetchone()
-    conn.close()
-    return _decode_competitor_rule(row)
+    try:
+        cursor = conn.execute(
+            """
+            INSERT INTO competitor_watch_rules (
+                competitor_channel_id, prompt_version, target_youtube_channel_id,
+                status, publication_mode, window_mode, guest_voice_pool,
+                manual_windows_json, content_format, dispatch_mode,
+                next_scan_at, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                competitor_channel_id,
+                prompt_version,
+                target_youtube_channel_id,
+                status,
+                publication_mode,
+                window_mode,
+                guest_voice_pool,
+                json.dumps(manual_windows or [], ensure_ascii=False),
+                content_format,
+                dispatch_mode,
+                now if status == "enabled" else "",
+                now,
+                now,
+            ),
+        )
+        conn.commit()
+        row = conn.execute(
+            "SELECT * FROM competitor_watch_rules WHERE id = ?", (cursor.lastrowid,)
+        ).fetchone()
+        return _decode_competitor_rule(row)
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
 
 
 def _competitor_rule_select() -> str:
@@ -10724,6 +11081,8 @@ def update_competitor_watch_rule(rule_id: int, **changes) -> dict | None:
         "rss_retry_after",
         "fallback_failure_count",
         "last_fallback_at",
+        "content_format",
+        "dispatch_mode",
     }
     assignments: list[str] = []
     values: list = []

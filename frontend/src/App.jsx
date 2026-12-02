@@ -21,6 +21,7 @@ import MuseStudio from './MuseStudio'
 import CrossPoster from './CrossPoster'
 import TrustBuilder from './TrustBuilder'
 import CompetitorRadar from './CompetitorRadar'
+import NicheResearch from './NicheResearch'
 import { openVideoStudioInGpm, openVideoWatchInGpm } from './gpmOpener'
 import UserGuideModal from './UserGuideModal'
 import RenderEngineBadge from './RenderEngineBadge.jsx'
@@ -2406,6 +2407,10 @@ function App() {
             <RadarNavIcon />
             <span>Competitor Radar</span>
           </li>
+          <li className={`nav-item ${activeView === 'nicheResearch' ? 'active' : ''}`} data-view="nicheResearch" onClick={() => setActiveView('nicheResearch')}>
+            <RadarNavIcon />
+            <span>Niche Research</span>
+          </li>
           <li className={`nav-item ${activeView === 'trustbuilder' ? 'active' : ''}`} data-view="trustbuilder" onClick={() => setActiveView('trustbuilder')}>Trust Builder</li>
           <li className={`nav-item ${activeView === 'crossposter' ? 'active' : ''}`} data-view="crossposter" onClick={() => setActiveView('crossposter')}>Cross-Poster</li>
           <ShortVideoMenu
@@ -2501,6 +2506,8 @@ function App() {
             <ChannelManager />
           ) : activeView === 'competitors' ? (
             <CompetitorRadar onOpenJobCenter={() => setActiveView('jobs')} />
+          ) : activeView === 'nicheResearch' ? (
+            <NicheResearch />
           ) : activeView === 'trustbuilder' ? (
             <TrustBuilder />
           ) : activeView === 'crossposter' ? (

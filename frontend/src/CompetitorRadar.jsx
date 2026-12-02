@@ -79,6 +79,7 @@ export default function CompetitorRadar({ onOpenJobCenter }) {
     competitor: '', prompt_version: '', target_youtube_channel_id: '',
     publication_mode: 'inherit', window_mode: 'learned', start: '08:00', end: '22:00',
     guest_voice_pool: '',
+    content_format: 'long', dispatch_mode: 'production',
     enabled: true,
   })
 
@@ -165,10 +166,12 @@ export default function CompetitorRadar({ onOpenJobCenter }) {
         ? [{ days: [0, 1, 2, 3, 4, 5, 6], start: form.start, end: form.end }]
         : [],
       enabled: form.enabled,
+      content_format: form.content_format,
+      dispatch_mode: form.dispatch_mode,
     }
     return run('create', () => request('/competitors/rules', {
       method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload),
-    }), 'Đã tạo rule; Radar đang lấy tối đa 15 video dài làm baseline và không tạo video lịch sử.').then(result => {
+    }), `Đã tạo rule ${form.content_format}; Radar lấy baseline đúng format${form.dispatch_mode === 'monitor_only' ? ' và chỉ theo dõi' : ''}.`).then(result => {
       if (result) setForm(current => ({ ...current, competitor: '' }))
     })
   }
@@ -187,6 +190,14 @@ export default function CompetitorRadar({ onOpenJobCenter }) {
       method: 'PATCH', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ guest_voice_pool: guestVoicePool }),
     }), 'Đã cập nhật nhóm giọng khách cho rule.')
+
+  const enableProduction = rule => {
+    if (!confirm(`Chuyển ${rule.competitor_title || rule.competitor_youtube_channel_id} từ chỉ theo dõi sang production? Video mới đúng format có thể tạo job sản xuất.`)) return
+    run(`production-${rule.id}`, () => request(`/competitors/rules/${rule.id}`, {
+      method: 'PATCH', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ dispatch_mode: 'production', confirm_production: true }),
+    }), 'Đã xác nhận chuyển rule sang production.')
+  }
 
   const deleteRule = rule => {
     if (!confirm(`Xóa rule theo dõi ${rule.competitor_title || rule.competitor_youtube_channel_id}?`)) return
@@ -291,7 +302,7 @@ export default function CompetitorRadar({ onOpenJobCenter }) {
 
       <form className="radar-card radar-create" onSubmit={createRule}>
         <div className="radar-card-title">
-          <div><h2>Thêm đối thủ</h2><small>Chỉ theo dõi video thường dài từ 3 phút; loại Shorts, live và premiere.</small></div>
+          <div><h2>Thêm đối thủ</h2><small>Theo dõi Long-form hoặc Shorts riêng biệt; live và premiere luôn bị loại.</small></div>
           <label className="radar-toggle"><input type="checkbox" checked={form.enabled} onChange={event => setForm({ ...form, enabled: event.target.checked })} /> Bật tự động</label>
         </div>
         <div className="radar-form-grid">
@@ -314,6 +325,16 @@ export default function CompetitorRadar({ onOpenJobCenter }) {
               <option value="inherit">Theo bộ prompt</option><option value="schedule">Lên lịch</option><option value="public">Đăng ngay Public</option>
             </select>
           </label>
+          <label>Format
+            <select value={form.content_format} onChange={event => setForm({ ...form, content_format: event.target.value })}>
+              <option value="long">Long-form</option><option value="shorts">Shorts (isShort=true)</option>
+            </select>
+          </label>
+          <label>Chế độ dispatch
+            <select value={form.dispatch_mode} onChange={event => setForm({ ...form, dispatch_mode: event.target.value })}>
+              <option value="production">Production</option><option value="monitor_only">Monitor only</option>
+            </select>
+          </label>
           <label>Nhóm giọng khách
             <select required value={form.guest_voice_pool} onChange={event => setForm({ ...form, guest_voice_pool: event.target.value })}>
               <option value="">Chọn nhóm giọng an toàn</option>
@@ -332,12 +353,12 @@ export default function CompetitorRadar({ onOpenJobCenter }) {
         </div>
         <div className="radar-create-footer">
           <small>{guestPoolOptions.length ? 'Radar chỉ auto-cast các giọng khách trong nhóm đã chọn.' : 'Chưa có nhóm giọng khách. Hãy cấp quyền và nhóm trong mục TTS.'}</small>
-          <button className="primary" disabled={busy === 'create' || !form.guest_voice_pool}>{busy === 'create' ? 'Đang resolve qua GPM…' : 'Tạo rule tự động'}</button>
+          <button className="primary" disabled={busy === 'create' || (form.dispatch_mode === 'production' && !form.guest_voice_pool)}>{busy === 'create' ? 'Đang resolve qua GPM…' : 'Tạo rule tự động'}</button>
         </div>
       </form>
 
       <section className="radar-card">
-        <div className="radar-card-title"><div><h2>Watch rules</h2><small>{rules.length} rule · chỉ video dài ≥ 3 phút · baseline không sinh video lịch sử</small></div></div>
+        <div className="radar-card-title"><div><h2>Watch rules</h2><small>{rules.length} rule · Long-form/Shorts tách riêng · baseline không sinh video lịch sử</small></div></div>
         {!rules.length ? <p className="radar-empty">Chưa có đối thủ nào được theo dõi.</p> : <div className="radar-rule-grid">
           {rules.map(rule => <article className="radar-rule" key={rule.id}>
             <div className="radar-rule-head">
@@ -345,7 +366,9 @@ export default function CompetitorRadar({ onOpenJobCenter }) {
               <span className={`radar-status ${rule.status}`}>{statusLabel(rule.status)}</span>
             </div>
             <dl>
-              <div><dt>Baseline</dt><dd>{rule.baseline_complete ? `${rule.baseline_video_count} video dài` : 'Chưa lấy'}</dd></div>
+              <div><dt>Baseline</dt><dd>{rule.baseline_complete ? `${rule.baseline_video_count} ${rule.content_format === 'shorts' ? 'Shorts' : 'video dài'}` : 'Chưa lấy'}</dd></div>
+              <div><dt>Format</dt><dd>{rule.content_format === 'shorts' ? 'Shorts' : 'Long-form'}</dd></div>
+              <div><dt>Dispatch</dt><dd>{rule.dispatch_mode || 'production'}</dd></div>
               <div><dt>Phát hành</dt><dd>{rule.publication_mode}</dd></div>
               <div><dt>Lần quét tới</dt><dd>{formatDate(rule.next_scan_at, rule.target_publication_timezone)}</dd></div>
               <div><dt>Nhịp quét</dt><dd>{rule.window_mode === 'manual' ? 'Thủ công' : 'Tự học'}</dd></div>
@@ -365,6 +388,7 @@ export default function CompetitorRadar({ onOpenJobCenter }) {
                 {guestPoolOptions.map(pool => <option key={pool.id} value={pool.id}>{pool.id} · {pool.voices.length} giọng</option>)}
               </select>
               <button disabled={busy === `scan-${rule.id}`} onClick={() => scanNow(rule)}>Quét ngay</button>
+              {rule.dispatch_mode === 'monitor_only' && <button disabled={busy === `production-${rule.id}`} onClick={() => enableProduction(rule)}>Xác nhận Production</button>}
               <button disabled={busy === `status-${rule.id}`} onClick={() => changeStatus(rule, rule.status === 'enabled' ? 'pause' : 'resume')}>{rule.status === 'enabled' ? 'Tạm dừng' : 'Bật lại'}</button>
               <button className="danger" disabled={busy === `delete-${rule.id}`} onClick={() => deleteRule(rule)}>Xóa</button>
             </div>

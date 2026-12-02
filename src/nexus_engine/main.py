@@ -112,6 +112,7 @@ from nexus_engine.services import (
     muse_provider,
     muse_settings,
     muse_studio_service,
+    niche_research_v2,
     short_video_api,
     short_video_worker,
     script_body_regeneration,
@@ -806,6 +807,8 @@ class CompetitorWatchRuleCreate(BaseModel):
     guest_voice_pool: str = Field(default="", max_length=40)
     manual_windows: List[dict] = Field(default_factory=list, max_length=14)
     enabled: bool = True
+    content_format: Literal["long", "shorts"] = "long"
+    dispatch_mode: Literal["production", "monitor_only"] = "production"
 
 
 class CompetitorWatchRuleUpdate(BaseModel):
@@ -813,6 +816,76 @@ class CompetitorWatchRuleUpdate(BaseModel):
     window_mode: Optional[Literal["learned", "manual"]] = None
     guest_voice_pool: Optional[str] = Field(default=None, max_length=40)
     manual_windows: Optional[List[dict]] = Field(default=None, max_length=14)
+    content_format: Optional[Literal["long", "shorts"]] = None
+    dispatch_mode: Optional[Literal["production", "monitor_only"]] = None
+    confirm_production: bool = False
+
+
+class NicheHandoffRequest(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+
+    channel_ids: List[str] = Field(alias="channelIds", min_length=1, max_length=5)
+    target_youtube_channel_id: int = Field(alias="targetYoutubeChannelId", ge=1)
+    prompt_version: str = Field(alias="promptVersion", min_length=1, max_length=120)
+
+
+class NicheV2ScanCreate(BaseModel):
+    model_config = ConfigDict(populate_by_name=True, extra="forbid")
+
+    channel_id: int = Field(alias="channelId", ge=1)
+    mode: Literal["discover", "seed", "validate"] = "discover"
+    seeds: List[str] = Field(default_factory=list, max_length=5)
+    region_code: str = Field(default="VN", alias="regionCode", min_length=2, max_length=2)
+    language_code: str = Field(default="vi", alias="languageCode", min_length=2, max_length=20)
+    market_timezone: str = Field(
+        default="Asia/Ho_Chi_Minh", alias="marketTimezone", min_length=3, max_length=80
+    )
+    formats: List[Literal["long", "shorts"]] = Field(min_length=1, max_length=2)
+    published_within_days: int = Field(default=120, alias="publishedWithinDays", ge=30, le=365)
+    new_channel_max_age_days: int = Field(default=365, alias="newChannelMaxAgeDays", ge=30, le=730)
+    small_channel_max_subscribers: int = Field(
+        default=100_000, alias="smallChannelMaxSubscribers", ge=1_000, le=10_000_000
+    )
+
+
+class NicheV2SettingsUpdate(BaseModel):
+    model_config = ConfigDict(populate_by_name=True, extra="forbid")
+
+    analytics_approved: Optional[bool] = Field(default=None, alias="analyticsApproved")
+    audit_reference: Optional[str] = Field(default=None, alias="auditReference", max_length=240)
+    confirmation_text: str = Field(default="", alias="confirmationText", max_length=80)
+    purge_derived: bool = Field(default=False, alias="purgeDerived")
+    ai_labels_enabled: Optional[bool] = Field(default=None, alias="aiLabelsEnabled")
+    default_region_code: Optional[str] = Field(default=None, alias="defaultRegionCode", max_length=2)
+    default_language_code: Optional[str] = Field(default=None, alias="defaultLanguageCode", max_length=20)
+    default_market_timezone: Optional[str] = Field(default=None, alias="defaultMarketTimezone", max_length=80)
+
+
+class NicheV2OpportunityUpdate(BaseModel):
+    model_config = ConfigDict(populate_by_name=True, extra="forbid")
+
+    shortlisted: Optional[bool] = None
+    user_label: Optional[str] = Field(default=None, alias="userLabel", max_length=120)
+    notes: Optional[str] = Field(default=None, max_length=4000)
+
+
+class NicheV2WatchlistCreate(BaseModel):
+    model_config = ConfigDict(populate_by_name=True, extra="forbid")
+
+    opportunity_id: str = Field(alias="opportunityId", min_length=1, max_length=64)
+
+
+class NicheV2WatchlistUpdate(BaseModel):
+    model_config = ConfigDict(populate_by_name=True, extra="forbid")
+
+    user_label: Optional[str] = Field(default=None, alias="userLabel", max_length=120)
+    notes: Optional[str] = Field(default=None, max_length=4000)
+
+
+class NicheV2WatchlistRefresh(BaseModel):
+    model_config = ConfigDict(populate_by_name=True, extra="forbid")
+
+    channel_id: int = Field(alias="channelId", ge=1)
 
 
 class CompetitorRuleStatusUpdate(BaseModel):
@@ -6518,6 +6591,18 @@ def resume_background_jobs() -> None:
     # consume them. Secrets remain decrypted only in the current process.
     account_store.load_account(migrate=True)
     tts.migrate_api_key_storage()
+    paused_niche_v2_scans = niche_research_v2.pause_interrupted_scans()
+    expired_niche_v2_data = niche_research_v2.purge_expired_data()
+    if paused_niche_v2_scans:
+        logger.info(
+            "Đã tạm dừng %d scan Niche Research v2 bị gián đoạn; cần resume thủ công.",
+            paused_niche_v2_scans,
+        )
+    if expired_niche_v2_data.get("evidence"):
+        logger.info(
+            "Đã xóa %d evidence Niche Research v2 quá hạn.",
+            expired_niche_v2_data["evidence"],
+        )
     # Adopt browser owners that survived a direct backend restart, but never
     # launch Chromium as a side effect of application startup.
     chatgpt_browser_service.arm_browser_service_idle_watchdog()
@@ -9941,12 +10026,13 @@ def _execute_competitor_scan_job(job: dict) -> None:
     target_channel = db.get_youtube_channel(int(rule["target_youtube_channel_id"]))
     if not target_channel:
         raise RuntimeError("Không tìm thấy kênh đích của rule Radar.")
-    _competitor_rule_preflight(
-        str(rule.get("prompt_version") or ""),
-        target_channel,
-        str(rule.get("publication_mode") or "inherit"),
-        str(rule.get("guest_voice_pool") or ""),
-    )
+    if rule.get("dispatch_mode") == "production":
+        _competitor_rule_preflight(
+            str(rule.get("prompt_version") or ""),
+            target_channel,
+            str(rule.get("publication_mode") or "inherit"),
+            str(rule.get("guest_voice_pool") or ""),
+        )
     raw_proxy = str(target_channel.get("gpm_proxy_info") or "").strip()
     if not parse_proxy_url(raw_proxy):
         raise ProxyConfigurationError(
@@ -9963,19 +10049,33 @@ def _execute_competitor_scan_job(job: dict) -> None:
     db.update_system_job(
         job["id"],
         progress=(
-            "Đang thử RSS và xác minh video dài qua proxy kênh đích"
+            f"Đang thử RSS và xác minh video {rule.get('content_format') or 'long'} qua proxy kênh đích"
             if use_rss
-            else "RSS đang cooldown; đang xác minh video dài qua Proxy HTML"
+            else f"RSS đang cooldown; đang xác minh video {rule.get('content_format') or 'long'} qua Proxy HTML"
         ),
     )
-    discovery = competitor_radar.discover_long_form_videos(
-        str(rule["competitor_youtube_channel_id"]),
-        raw_proxy,
-        str(target_channel.get("gpm_profile_id") or ""),
-        limit=competitor_radar.BASELINE_VIDEO_COUNT,
-        use_rss=use_rss,
-        known_videos=known_videos,
-    )
+    content_format = str(rule.get("content_format") or "long")
+    expected_content_type = "short" if content_format == "shorts" else "long_form"
+    discovery_kwargs = {
+        "limit": competitor_radar.BASELINE_VIDEO_COUNT,
+        "use_rss": use_rss,
+        "known_videos": known_videos,
+    }
+    if content_format == "long":
+        discovery = competitor_radar.discover_long_form_videos(
+            str(rule["competitor_youtube_channel_id"]),
+            raw_proxy,
+            str(target_channel.get("gpm_profile_id") or ""),
+            **discovery_kwargs,
+        )
+    else:
+        discovery = competitor_radar.discover_videos(
+            str(rule["competitor_youtube_channel_id"]),
+            raw_proxy,
+            str(target_channel.get("gpm_profile_id") or ""),
+            content_format=content_format,
+            **discovery_kwargs,
+        )
     source_videos = list(discovery.get("items") or [])
     scan_source = str(discovery.get("scan_source") or "")
     rss_error = str(discovery.get("rss_error") or "")
@@ -9986,7 +10086,8 @@ def _execute_competitor_scan_job(job: dict) -> None:
     pending_count = 0
     for source in source_videos:
         eligibility = str(source.get("eligibility_status") or "metadata_pending")
-        if eligibility == "eligible":
+        format_matches = str(source.get("content_type") or "") == expected_content_type
+        if eligibility == "eligible" and format_matches:
             eligible_count += 1
         elif eligibility == "excluded":
             excluded_count += 1
@@ -10010,7 +10111,9 @@ def _execute_competitor_scan_job(job: dict) -> None:
             metadata_checked_at=source.get("metadata_checked_at", ""),
             metadata={"updated_at": source.get("updated_at", "")},
         )
-        if eligibility != "eligible" or bool(source_row.get("is_baseline")):
+        if eligibility != "eligible" or not format_matches or bool(source_row.get("is_baseline")):
+            continue
+        if str(rule.get("dispatch_mode") or "production") == "monitor_only":
             continue
         existing_dispatch = db.get_competitor_dispatch(
             int(source_row["id"]), str(rule["prompt_version"])
@@ -10081,7 +10184,7 @@ def _execute_competitor_scan_job(job: dict) -> None:
         item.get("published_at", "")
         for item in source_history
         if item.get("eligibility_status") == "eligible"
-        and item.get("content_type") == "long_form"
+        and item.get("content_type") == expected_content_type
         and item.get("published_at_confidence") == "exact"
     ]
     next_scan = competitor_radar.next_scan_at(
@@ -10215,6 +10318,192 @@ def _competitor_radar_scheduler() -> None:
             )
 
 
+@app.get("/api/niche-research/v2/capabilities")
+def get_niche_v2_capabilities(
+    response: Response,
+    channel_id: int = Query(alias="channelId", ge=1),
+):
+    response.headers["Cache-Control"] = "no-store"
+    try:
+        return niche_research_v2.capabilities(channel_id)
+    except niche_research_v2.NicheV2Error as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.get("/api/niche-research/v2/score-catalog")
+def get_niche_v2_score_catalog(response: Response):
+    response.headers["Cache-Control"] = "no-store"
+    return niche_research_v2.score_catalog()
+
+
+@app.get("/api/niche-research/v2/settings")
+def get_niche_v2_settings(response: Response):
+    response.headers["Cache-Control"] = "no-store"
+    return niche_research_v2.get_settings()
+
+
+@app.patch("/api/niche-research/v2/settings")
+def patch_niche_v2_settings(request: NicheV2SettingsUpdate, response: Response):
+    response.headers["Cache-Control"] = "no-store"
+    values = request.model_dump(exclude_unset=True)
+    try:
+        return niche_research_v2.update_settings(**values)
+    except niche_research_v2.NicheV2Error as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@app.post("/api/niche-research/v2/scans")
+def create_niche_v2_scan(request: NicheV2ScanCreate, response: Response):
+    response.headers["Cache-Control"] = "no-store"
+    try:
+        return niche_research_v2.create_scan(
+            channel_id=request.channel_id,
+            mode=request.mode,
+            region_code=request.region_code,
+            language_code=request.language_code,
+            market_timezone=request.market_timezone,
+            formats=list(request.formats),
+            seeds=list(request.seeds),
+            published_within_days=request.published_within_days,
+            new_channel_max_age_days=request.new_channel_max_age_days,
+            small_channel_max_subscribers=request.small_channel_max_subscribers,
+        )
+    except niche_research_v2.NicheV2Error as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@app.get("/api/niche-research/v2/scans")
+def list_niche_v2_scans(response: Response, limit: int = Query(50, ge=1, le=200)):
+    response.headers["Cache-Control"] = "no-store"
+    return {"scans": niche_research_v2.list_scans(limit=limit)}
+
+
+@app.get("/api/niche-research/v2/scans/{scan_id}")
+def get_niche_v2_scan(scan_id: str, response: Response):
+    response.headers["Cache-Control"] = "no-store"
+    scan = niche_research_v2.get_scan(scan_id, include_opportunities=True)
+    if not scan:
+        raise HTTPException(status_code=404, detail="Không tìm thấy Niche Research v2 scan.")
+    return scan
+
+
+@app.post("/api/niche-research/v2/scans/{scan_id}/cancel")
+def cancel_niche_v2_scan(scan_id: str, response: Response):
+    response.headers["Cache-Control"] = "no-store"
+    try:
+        return niche_research_v2.request_cancel(scan_id)
+    except niche_research_v2.NicheV2Error as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@app.post("/api/niche-research/v2/scans/{scan_id}/resume")
+def resume_niche_v2_scan(scan_id: str, response: Response):
+    response.headers["Cache-Control"] = "no-store"
+    try:
+        return niche_research_v2.resume_scan(scan_id)
+    except niche_research_v2.NicheV2Error as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@app.get("/api/niche-research/v2/scans/{scan_id}/opportunities")
+def list_niche_v2_opportunities(scan_id: str, response: Response):
+    response.headers["Cache-Control"] = "no-store"
+    if not niche_research_v2.get_scan(scan_id, include_opportunities=False):
+        raise HTTPException(status_code=404, detail="Không tìm thấy scan.")
+    return {"opportunities": niche_research_v2.list_opportunities(scan_id)}
+
+
+@app.get("/api/niche-research/v2/opportunities/{opportunity_id}")
+def get_niche_v2_opportunity(opportunity_id: str, response: Response):
+    response.headers["Cache-Control"] = "no-store"
+    opportunity = niche_research_v2.get_opportunity(opportunity_id, include_evidence=True)
+    if not opportunity:
+        raise HTTPException(status_code=404, detail="Không tìm thấy opportunity.")
+    return opportunity
+
+
+@app.patch("/api/niche-research/v2/opportunities/{opportunity_id}")
+def patch_niche_v2_opportunity(
+    opportunity_id: str, request: NicheV2OpportunityUpdate, response: Response
+):
+    response.headers["Cache-Control"] = "no-store"
+    values = request.model_dump(exclude_unset=True)
+    try:
+        return niche_research_v2.update_opportunity(opportunity_id, **values)
+    except niche_research_v2.NicheV2Error as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@app.post("/api/niche-research/v2/opportunities/{opportunity_id}/handoff")
+def handoff_niche_v2_opportunity(
+    opportunity_id: str, request: NicheHandoffRequest, response: Response
+):
+    response.headers["Cache-Control"] = "no-store"
+    target_channel = _resolve_rule_target_channel(
+        request.prompt_version,
+        request.target_youtube_channel_id,
+    )
+    _require_radar_channel_isolation(target_channel)
+    try:
+        return niche_research_v2.handoff_opportunity(
+            opportunity_id,
+            channel_ids=request.channel_ids,
+            prompt_version=request.prompt_version,
+            target_youtube_channel_id=int(target_channel["id"]),
+        )
+    except niche_research_v2.NicheV2Error as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.get("/api/niche-research/v2/watchlists")
+def list_niche_v2_watchlists(response: Response):
+    response.headers["Cache-Control"] = "no-store"
+    return {"watchlists": niche_research_v2.list_watchlists()}
+
+
+@app.post("/api/niche-research/v2/watchlists")
+def create_niche_v2_watchlist(request: NicheV2WatchlistCreate, response: Response):
+    response.headers["Cache-Control"] = "no-store"
+    try:
+        return niche_research_v2.add_watchlist(request.opportunity_id)
+    except niche_research_v2.NicheV2Error as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.patch("/api/niche-research/v2/watchlists/{watchlist_id}")
+def patch_niche_v2_watchlist(
+    watchlist_id: str, request: NicheV2WatchlistUpdate, response: Response
+):
+    response.headers["Cache-Control"] = "no-store"
+    try:
+        return niche_research_v2.update_watchlist(
+            watchlist_id, **request.model_dump(exclude_unset=True)
+        )
+    except niche_research_v2.NicheV2Error as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@app.delete("/api/niche-research/v2/watchlists/{watchlist_id}")
+def delete_niche_v2_watchlist(watchlist_id: str, response: Response):
+    response.headers["Cache-Control"] = "no-store"
+    if not niche_research_v2.delete_watchlist(watchlist_id):
+        raise HTTPException(status_code=404, detail="Không tìm thấy watchlist.")
+    return {"deleted": True, "id": watchlist_id}
+
+
+@app.post("/api/niche-research/v2/watchlists/{watchlist_id}/refresh")
+def refresh_niche_v2_watchlist(
+    watchlist_id: str, request: NicheV2WatchlistRefresh, response: Response
+):
+    response.headers["Cache-Control"] = "no-store"
+    try:
+        return niche_research_v2.refresh_watchlist(
+            watchlist_id, channel_id=request.channel_id
+        )
+    except niche_research_v2.NicheV2Error as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
 @app.get("/api/competitors/rules")
 def list_competitor_rules():
     return {"rules": db.list_competitor_watch_rules()}
@@ -10233,7 +10522,7 @@ async def create_competitor_rule(request: CompetitorWatchRuleCreate):
         request.prompt_version, request.target_youtube_channel_id
     )
     _require_radar_channel_isolation(target_channel)
-    if request.enabled:
+    if request.enabled and request.dispatch_mode == "production":
         _competitor_rule_preflight(
             request.prompt_version,
             target_channel,
@@ -10258,12 +10547,14 @@ async def create_competitor_rule(request: CompetitorWatchRuleCreate):
             window_mode=request.window_mode,
             guest_voice_pool=guest_voice_pool,
             manual_windows=manual_windows,
+            content_format=request.content_format,
+            dispatch_mode=request.dispatch_mode,
         )
     except Exception as exc:
         if "UNIQUE constraint failed" in str(exc):
             raise HTTPException(
                 status_code=409,
-                detail="Đối thủ này đã được theo dõi bởi bộ prompt đã chọn.",
+                detail="Đối thủ và format này đã được theo dõi bởi bộ prompt đã chọn.",
             ) from exc
         raise
     if request.enabled:
@@ -10277,6 +10568,19 @@ def update_competitor_rule(rule_id: int, request: CompetitorWatchRuleUpdate):
     if not rule:
         raise HTTPException(status_code=404, detail="Không tìm thấy rule Radar.")
     changes = request.model_dump(exclude_unset=True)
+    confirm_production = bool(changes.pop("confirm_production", False))
+    if (
+        changes.get("dispatch_mode") == "production"
+        and rule.get("dispatch_mode") == "monitor_only"
+        and not confirm_production
+    ):
+        raise HTTPException(
+            status_code=409,
+            detail="Chuyển monitor_only sang production cần xác nhận riêng.",
+        )
+    if "content_format" in changes and changes["content_format"] != rule.get("content_format"):
+        changes["baseline_complete"] = False
+        changes["baseline_video_count"] = 0
     if "guest_voice_pool" in changes:
         try:
             changes["guest_voice_pool"] = voice_config.normalize_voice_pool_id(
@@ -10293,14 +10597,17 @@ def update_competitor_rule(rule_id: int, request: CompetitorWatchRuleUpdate):
     if rule.get("status") == "enabled" and {
         "publication_mode",
         "guest_voice_pool",
+        "dispatch_mode",
     }.intersection(changes):
-        target_channel = db.get_youtube_channel(int(rule["target_youtube_channel_id"]))
-        _competitor_rule_preflight(
-            str(rule["prompt_version"]),
-            target_channel or {},
-            str(changes.get("publication_mode", rule.get("publication_mode") or "inherit")),
-            str(changes.get("guest_voice_pool", rule.get("guest_voice_pool") or "")),
-        )
+        effective_dispatch = str(changes.get("dispatch_mode", rule.get("dispatch_mode") or "production"))
+        if effective_dispatch == "production":
+            target_channel = db.get_youtube_channel(int(rule["target_youtube_channel_id"]))
+            _competitor_rule_preflight(
+                str(rule["prompt_version"]),
+                target_channel or {},
+                str(changes.get("publication_mode", rule.get("publication_mode") or "inherit")),
+                str(changes.get("guest_voice_pool", rule.get("guest_voice_pool") or "")),
+            )
     return db.update_competitor_watch_rule(rule_id, **changes)
 
 
@@ -10312,12 +10619,13 @@ def update_competitor_rule_status(rule_id: int, request: CompetitorRuleStatusUpd
     if request.action == "pause":
         return db.update_competitor_watch_rule(rule_id, status="paused", next_scan_at="")
     target_channel = db.get_youtube_channel(int(rule["target_youtube_channel_id"]))
-    _competitor_rule_preflight(
-        str(rule["prompt_version"]),
-        target_channel or {},
-        str(rule["publication_mode"]),
-        str(rule.get("guest_voice_pool") or ""),
-    )
+    if rule.get("dispatch_mode") == "production":
+        _competitor_rule_preflight(
+            str(rule["prompt_version"]),
+            target_channel or {},
+            str(rule["publication_mode"]),
+            str(rule.get("guest_voice_pool") or ""),
+        )
     resumed = db.update_competitor_watch_rule(
         rule_id, status="enabled", next_scan_at=db.utc_now(), last_error=""
     )
@@ -10332,12 +10640,13 @@ def scan_competitor_rule_now(rule_id: int):
     if not rule:
         raise HTTPException(status_code=404, detail="Không tìm thấy rule Radar.")
     target_channel = db.get_youtube_channel(int(rule["target_youtube_channel_id"]))
-    _competitor_rule_preflight(
-        str(rule["prompt_version"]),
-        target_channel or {},
-        str(rule["publication_mode"]),
-        str(rule.get("guest_voice_pool") or ""),
-    )
+    if rule.get("dispatch_mode") == "production":
+        _competitor_rule_preflight(
+            str(rule["prompt_version"]),
+            target_channel or {},
+            str(rule["publication_mode"]),
+            str(rule.get("guest_voice_pool") or ""),
+        )
     return _enqueue_competitor_scan(rule_id, automatic=False)
 
 
@@ -17513,6 +17822,18 @@ def _tts_preview_cleanup_scheduler() -> None:
 
 def _run_scheduled_system_cleanup_attempt() -> bool:
     """Run one guarded cleanup attempt and report whether it completed."""
+    try:
+        niche_v2_cleanup = niche_research_v2.purge_expired_data()
+        if niche_v2_cleanup.get("evidence"):
+            logger.info(
+                "Scheduled cleanup removed %d expired Niche Research v2 evidence rows.",
+                niche_v2_cleanup["evidence"],
+            )
+    except Exception as exc:
+        logger.error(
+            "Scheduled Niche Research v2 retention cleanup failed: %s",
+            security_logging.redact_sensitive(exc),
+        )
     try:
         cleanup_status = maintenance_guard.get_cleanup_status()
     except Exception as exc:
