@@ -41,6 +41,7 @@ GENERATION_POLL_SECONDS = 1.0
 SUBMISSION_ACK_TIMEOUT_SECONDS = 10.0
 SUBMISSION_ACK_POLL_SECONDS = 0.5
 PROMPT_SUBMIT_READY_TIMEOUT_SECONDS = 15.0
+PROMPT_MIN_INTERVAL_SECONDS = 5.0
 AGENT_SESSION_RESET_TIMEOUT_SECONDS = 10.0
 AGENT_SETTINGS_BUTTON_TIMEOUT_SECONDS = 10.0
 AGENT_SETTINGS_SAVE_TIMEOUT_SECONDS = 5.0
@@ -127,6 +128,12 @@ class FlowAgentLimitReached(FlowCreditExhausted):
     """Raised when Google Flow limits daily conversational interactions with Flow Agent."""
 
     reason_code = "flow_agent_limit_reached"
+
+
+class FlowRateLimitError(FlowGenerationError):
+    """Raised when Google Flow temporarily rate-limits prompt submissions."""
+
+    reason_code = "flow_rate_limit"
 
 
 class FlowGenerationStartError(RuntimeError):
@@ -408,6 +415,55 @@ def _is_flow_agent_limit_error(text: str) -> bool:
     return any(cue in normalized for cue in explicit_cues)
 
 
+def _is_flow_rate_limit_error(text: str) -> bool:
+    """Return True if the error indicates Google Flow temporary submission rate limiting."""
+    if not text:
+        return False
+    import unicodedata
+
+    normalized = unicodedata.normalize(
+        "NFKD", str(text).replace("Đ", "D").replace("đ", "d")
+    )
+    normalized = normalized.encode("ASCII", "ignore").decode("utf-8").casefold()
+    normalized = re.sub(r"\s+", " ", normalized).strip()
+    if not normalized:
+        return False
+    rate_limit_cues = (
+        "ban dang hoi qua nhanh",
+        "hoi cham chut",
+        "vui long hoi cham",
+        "asking too fast",
+        "please slow down",
+        "slow down and try again",
+        "too many requests",
+        "rate limit",
+    )
+    return any(cue in normalized for cue in rate_limit_cues)
+
+
+def _classify_flow_error(text: str, *, media_type: str = "image") -> FlowGenerationError:
+    """Classify an explicit Flow UI error into the narrowest domain exception."""
+    if _is_flow_rate_limit_error(text):
+        return FlowRateLimitError(
+            f"Google Flow yêu cầu gửi chậm lại ({media_type}): {text}"
+        )
+    if _is_flow_agent_limit_error(text):
+        return FlowAgentLimitReached(
+            f"Google Flow đã đạt giới hạn tương tác của Tác nhân (Flow Agent): {text}"
+        )
+    if media_type == "video" and _is_flow_video_credit_exhausted_error(text):
+        return FlowVideoCreditExhausted(
+            f"Google Flow đã xác nhận hết credit khi tạo video: {text}"
+        )
+    if media_type != "video" and _is_flow_image_credit_exhausted_error(text):
+        return FlowImageCreditExhausted(
+            f"Google Flow đã xác nhận hết hạn mức tạo ảnh (Nano Banana): {text}"
+        )
+    return FlowGenerationError(
+        f"Google Flow báo lỗi khi tạo {media_type}: {text}"
+    )
+
+
 def _upgrade_google_cdn_image_url(url: str) -> str:
     """If url is a Google CDN image with thumbnail size params (e.g. =s512, =w512-h288), upgrade to =s0."""
     clean = str(url or "").strip()
@@ -427,6 +483,7 @@ class GoogleFlowWorker:
     _session_video_frame_assets: dict[str, dict[str, dict[str, str]]] = {}
     _session_configured_agent_projects: set[str] = set()
     _session_configured_agent_image_projects: dict[str, tuple[str, str, int]] = {}
+    _session_last_prompt_submitted_at: dict[str, float] = {}
 
     def __init__(self, page: Page):
         self.page = page
@@ -1207,15 +1264,25 @@ class GoogleFlowWorker:
     ) -> Locator | None:
         """Return the visible Agent settings button, ignoring hidden trigger clones."""
         exact_selector = (
+            "flow-agent-panel .header-right button[aria-label='Cài đặt tác nhân' i], "
+            "flow-agent-panel .header-right button[aria-label='Agent settings' i], "
+            "flow-agent-panel button[aria-label='Cài đặt tác nhân' i], "
+            "flow-agent-panel button[aria-label='Agent settings' i], "
             "flow-creative-agent-prompt-box button[aria-label='Cài đặt' i], "
             "flow-creative-agent-prompt-box button[aria-label='Settings' i], "
             "flow-creative-agent-prompt-box button[aria-label='Agent settings' i]"
         )
         fallback_selector = (
+            "flow-agent-panel button:has(mat-icon:text-is('settings_2')), "
+            "flow-agent-panel button:has(mat-icon:text-is('settings')), "
+            "flow-agent-panel button:has(mat-icon:text-is('tune')), "
+            "flow-agent-panel button[aria-label*='cài đặt' i], "
+            "flow-agent-panel button[aria-label*='settings' i], "
             "flow-creative-agent-prompt-box button[aria-label*='settings' i], "
             "flow-creative-agent-prompt-box button[aria-label*='cài đặt' i], "
             "flow-creative-agent-prompt-box button:has(mat-icon:text-is('tune')), "
             "flow-creative-agent-prompt-box button:has(mat-icon:text-is('settings')), "
+            "flow-creative-agent-prompt-box button:has(mat-icon:text-is('settings_2')), "
             "flow-creative-agent-prompt-box button.settings-button"
         )
         deadline = time.monotonic() + max(0.0, timeout)
@@ -1276,6 +1343,39 @@ class GoogleFlowWorker:
             if time.monotonic() >= deadline:
                 return None
             await asyncio.sleep(0.2)
+
+    async def _close_agent_settings_panel(self, timeout: float = 5.0) -> bool:
+        """Close any open Agent settings views until the chat prompt box is visible."""
+        deadline = time.monotonic() + max(0.5, timeout)
+        prompt_box = self.page.locator("flow-creative-agent-prompt-box").first
+        while time.monotonic() < deadline:
+            try:
+                if await prompt_box.is_visible(timeout=200):
+                    return True
+            except Exception:
+                pass
+            back_btn = self.page.locator(
+                "flow-agent-panel button:has(mat-icon:text-is('arrow_back')), "
+                "flow-agent-panel button[aria-label*='quay lại' i], "
+                "flow-agent-panel button[aria-label*='back' i], "
+                "button.close-button, button[aria-label*='đóng' i], button[aria-label*='close' i]"
+            ).first
+            try:
+                if await back_btn.is_visible(timeout=300):
+                    await back_btn.click(timeout=1500)
+                    await asyncio.sleep(0.3)
+                    continue
+            except Exception:
+                pass
+            try:
+                await self.page.keyboard.press("Escape")
+                await asyncio.sleep(0.2)
+            except Exception:
+                pass
+        try:
+            return await prompt_box.is_visible(timeout=200)
+        except Exception:
+            return False
 
     async def ensure_agent_image_settings(
         self,
@@ -1348,80 +1448,104 @@ class GoogleFlowWorker:
                 if not await panel.is_visible(timeout=1000):
                     raise FlowAgentSettingsError("Bảng Cài đặt tác nhân không xuất hiện.")
 
-            if not await self._click_agent_setting_text(
+            await self._click_agent_setting_text(
                 panel,
                 ("Không bao giờ", "Never"),
-            ):
-                raise FlowAgentSettingsError("Không chọn được chế độ xác nhận 'Không bao giờ'.")
-            if not await self._click_agent_setting_text(
-                panel,
-                (aspect_ratio,),
-                use_last=False,
-            ):
-                raise FlowAgentSettingsError(
-                    f"Không chọn được tỷ lệ ảnh Agent {aspect_ratio}."
-                )
-            if not await self._click_agent_setting_text(
-                panel,
-                (f"x{output_count}",),
-                use_last=False,
-            ):
-                raise FlowAgentSettingsError(
-                    f"Không chọn được số lượng ảnh Agent x{output_count}."
-                )
+            )
 
-            model_select = panel.locator(
-                "[role='combobox'], mat-select, button:has(mat-icon:text-is('arrow_drop_down'))"
+            img_row = panel.locator(
+                ".image-defaults-row, button:has-text('Chế độ mặc định cho hình ảnh'), button:has-text('Image defaults')"
             ).first
-            if not await model_select.is_visible(timeout=1000):
-                raise FlowAgentSettingsError("Không tìm thấy bộ chọn model ảnh Agent.")
-            await model_select.click(timeout=2000)
-            await asyncio.sleep(0.2)
-            model_option = None
-            for label in model_labels:
-                option = self.page.locator("[role='option'], mat-option").filter(
-                    has_text=re.compile(rf"{re.escape(label)}", re.IGNORECASE)
-                ).first
-                if await option.is_visible(timeout=500):
-                    model_option = option
-                    break
-                fallback_opt = self.page.get_by_text(label, exact=False).first
-                if await fallback_opt.is_visible(timeout=500):
-                    model_option = fallback_opt
-                    break
-            if model_option is None:
-                raise FlowAgentSettingsError(
-                    f"Model ảnh '{model_id}' không có trong Google Flow Agent."
+            is_nested = await img_row.is_visible(timeout=500)
+            if is_nested:
+                row_text = await img_row.inner_text()
+                needs_subview = (
+                    aspect_ratio not in row_text
+                    or f"x{output_count}" not in row_text
+                    or not any(lbl in row_text for lbl in model_labels)
                 )
-            await model_option.click(force=True, timeout=2000)
-            await asyncio.sleep(0.2)
+                if needs_subview:
+                    await img_row.click(timeout=1500)
+                    await asyncio.sleep(0.4)
 
-            save_button = await self._find_agent_settings_save_button(panel)
-            if save_button is not None and await save_button.is_visible(timeout=500):
-                await save_button.click(timeout=2000)
+                    ratio_btn = panel.locator("mat-button-toggle, button").filter(
+                        has_text=re.compile(rf"\b{re.escape(aspect_ratio)}\b")
+                    ).first
+                    if await ratio_btn.is_visible(timeout=500):
+                        await ratio_btn.click(timeout=1500)
+                        await asyncio.sleep(0.2)
+
+                    count_btn = panel.locator("mat-button-toggle, button").filter(
+                        has_text=re.compile(rf"\bx{output_count}\b")
+                    ).first
+                    if await count_btn.is_visible(timeout=500):
+                        await count_btn.click(timeout=1500)
+                        await asyncio.sleep(0.2)
+
+                    for label in model_labels:
+                        model_opt = panel.locator("button, mat-button-toggle, [role='option'], div").filter(
+                            has_text=re.compile(rf"{re.escape(label)}", re.IGNORECASE)
+                        ).first
+                        if await model_opt.is_visible(timeout=400):
+                            await model_opt.click(timeout=1500)
+                            await asyncio.sleep(0.2)
+                            break
+
+                    sub_back = panel.locator(
+                        "button[aria-label*='quay lại' i], button[aria-label*='back' i], button:has(mat-icon:text-is('arrow_back'))"
+                    ).first
+                    if await sub_back.is_visible(timeout=500):
+                        await sub_back.click(timeout=1500)
+                        await asyncio.sleep(0.3)
             else:
-                close_button = panel.locator(
-                    "button:has-text('close'), button mat-icon:text-is('close'), "
-                    "button[aria-label*='close' i], button[aria-label*='đóng' i], "
-                    "button.close-button"
-                ).first
-                if await close_button.is_visible(timeout=500):
-                    await close_button.click(timeout=1500)
-                else:
-                    await self.page.keyboard.press("Escape")
+                if not await self._click_agent_setting_text(
+                    panel,
+                    (aspect_ratio,),
+                    use_last=False,
+                ):
+                    raise FlowAgentSettingsError(
+                        f"Không chọn được tỷ lệ ảnh Agent {aspect_ratio}."
+                    )
+                if not await self._click_agent_setting_text(
+                    panel,
+                    (f"x{output_count}",),
+                    use_last=False,
+                ):
+                    raise FlowAgentSettingsError(
+                        f"Không chọn được số lượng ảnh Agent x{output_count}."
+                    )
 
-            deadline = time.monotonic() + 5.0
-            while await panel.is_visible(timeout=100):
-                if time.monotonic() >= deadline:
-                    await self.page.keyboard.press("Escape")
-                    await asyncio.sleep(0.3)
-                    if not await panel.is_visible(timeout=100):
-                        break
-                    raise FlowAgentSettingsError("Bảng Cài đặt tác nhân không đóng sau khi lưu.")
-                await asyncio.sleep(0.2)
+                model_select = panel.locator(
+                    "[role='combobox'], mat-select, button:has(mat-icon:text-is('arrow_drop_down'))"
+                ).first
+                if await model_select.is_visible(timeout=1000):
+                    await model_select.click(timeout=2000)
+                    await asyncio.sleep(0.2)
+                    model_option = None
+                    for label in model_labels:
+                        option = self.page.locator("[role='option'], mat-option").filter(
+                            has_text=re.compile(rf"{re.escape(label)}", re.IGNORECASE)
+                        ).first
+                        if await option.is_visible(timeout=500):
+                            model_option = option
+                            break
+                        fallback_opt = self.page.get_by_text(label, exact=False).first
+                        if await fallback_opt.is_visible(timeout=500):
+                            model_option = fallback_opt
+                            break
+                    if model_option is not None:
+                        await model_option.click(force=True, timeout=2000)
+                        await asyncio.sleep(0.2)
+
+                save_button = await self._find_agent_settings_save_button(panel)
+                if save_button is not None and await save_button.is_visible(timeout=500):
+                    await save_button.click(timeout=2000)
+
+            await self._close_agent_settings_panel(timeout=5.0)
+
         except Exception as exc:
             try:
-                await self.page.keyboard.press("Escape")
+                await self._close_agent_settings_panel(timeout=3.0)
             except Exception:
                 pass
             if await self._is_agent_interface_active():
@@ -1511,84 +1635,91 @@ class GoogleFlowWorker:
                 if not await panel.is_visible(timeout=1000):
                     raise FlowAgentSettingsError("Bảng Cài đặt tác nhân không xuất hiện.")
 
-            if not await self._click_agent_setting_text(
+            await self._click_agent_setting_text(
                 panel,
                 ("Không bao giờ", "Never"),
-            ):
-                raise FlowAgentSettingsError("Không chọn được chế độ xác nhận 'Không bao giờ'.")
+            )
 
-            # NOTE: On modern Google Flow Agent, video aspect ratio is inherited from reference frames / canvas;
-            # the Agent Settings panel only has aspect ratio buttons in the Image block.
-            # We preserve output_count in the Video block using use_last=True.
-            if not await self._click_agent_setting_text(
-                panel,
-                (f"x{output_count}",),
-                use_last=True,
-            ):
-                raise FlowAgentSettingsError(
-                    f"Không chọn được số lượng video Agent x{output_count}."
+            vid_row = panel.locator(
+                ".video-defaults-row, button:has-text('Chế độ mặc định cho video'), button:has-text('Video defaults')"
+            ).first
+            is_nested = await vid_row.is_visible(timeout=500)
+            if is_nested:
+                row_text = await vid_row.inner_text()
+                needs_subview = (
+                    f"x{output_count}" not in row_text
+                    or not any(lbl in row_text for lbl in model_labels)
                 )
+                if needs_subview:
+                    await vid_row.click(timeout=1500)
+                    await asyncio.sleep(0.4)
 
-            model_select = panel.locator(
-                "[role='combobox'], mat-select, button:has(mat-icon:text-is('arrow_drop_down'))"
-            ).last
-            if not await model_select.is_visible(timeout=1000):
-                raise FlowAgentSettingsError("Không tìm thấy bộ chọn model video Agent.")
-            await model_select.click(timeout=2000)
-            await asyncio.sleep(0.2)
-            model_option = None
+                    count_btn = panel.locator("mat-button-toggle, button").filter(
+                        has_text=re.compile(rf"\bx{output_count}\b")
+                    ).first
+                    if await count_btn.is_visible(timeout=500):
+                        await count_btn.click(timeout=1500)
+                        await asyncio.sleep(0.2)
 
-            # Build list of candidate labels: first try desired model labels, then fallback to Omni 1.1 Flash labels
-            candidate_labels = list(model_labels or ())
-            for omni_label in FLOW_VIDEO_MODEL_LABELS.get("omni_1_1_flash", ()):
-                if omni_label not in candidate_labels:
-                    candidate_labels.append(omni_label)
+                    for label in model_labels:
+                        model_opt = panel.locator("button, mat-button-toggle, [role='option'], div").filter(
+                            has_text=re.compile(rf"{re.escape(label)}", re.IGNORECASE)
+                        ).first
+                        if await model_opt.is_visible(timeout=400):
+                            await model_opt.click(timeout=1500)
+                            await asyncio.sleep(0.2)
+                            break
 
-            for label in candidate_labels:
-                option = self.page.locator("[role='option'], mat-option").filter(
-                    has_text=re.compile(rf"{re.escape(label)}", re.IGNORECASE)
-                ).first
-                if await option.is_visible(timeout=500):
-                    model_option = option
-                    break
-                fallback_opt = self.page.get_by_text(label, exact=False).last
-                if await fallback_opt.is_visible(timeout=500):
-                    model_option = fallback_opt
-                    break
-
-            if model_option is None:
-                raise FlowAgentSettingsError(
-                    f"Model video '{model_id}' không có trong Google Flow Agent."
-                )
-            await model_option.click(force=True, timeout=2000)
-            await asyncio.sleep(0.2)
-
-            save_button = await self._find_agent_settings_save_button(panel)
-            if save_button is not None and await save_button.is_visible(timeout=500):
-                await save_button.click(timeout=2000)
+                    sub_back = panel.locator(
+                        "button[aria-label*='quay lại' i], button[aria-label*='back' i], button:has(mat-icon:text-is('arrow_back'))"
+                    ).first
+                    if await sub_back.is_visible(timeout=500):
+                        await sub_back.click(timeout=1500)
+                        await asyncio.sleep(0.3)
             else:
-                close_button = panel.locator(
-                    "button:has-text('close'), button mat-icon:text-is('close'), "
-                    "button[aria-label*='close' i], button[aria-label*='đóng' i], "
-                    "button.close-button"
-                ).first
-                if await close_button.is_visible(timeout=500):
-                    await close_button.click(timeout=1500)
-                else:
-                    await self.page.keyboard.press("Escape")
+                await self._click_agent_setting_text(
+                    panel,
+                    (f"x{output_count}",),
+                    use_last=True,
+                )
 
-            deadline = time.monotonic() + 5.0
-            while await panel.is_visible(timeout=100):
-                if time.monotonic() >= deadline:
-                    await self.page.keyboard.press("Escape")
-                    await asyncio.sleep(0.3)
-                    if not await panel.is_visible(timeout=100):
-                        break
-                    raise FlowAgentSettingsError("Bảng Cài đặt tác nhân không đóng sau khi lưu.")
-                await asyncio.sleep(0.2)
+                model_select = panel.locator(
+                    "[role='combobox'], mat-select, button:has(mat-icon:text-is('arrow_drop_down'))"
+                ).last
+                if await model_select.is_visible(timeout=1000):
+                    await model_select.click(timeout=2000)
+                    await asyncio.sleep(0.2)
+                    candidate_labels = list(model_labels or ())
+                    for omni_label in FLOW_VIDEO_MODEL_LABELS.get("omni_1_1_flash", ()):
+                        if omni_label not in candidate_labels:
+                            candidate_labels.append(omni_label)
+
+                    model_option = None
+                    for label in candidate_labels:
+                        option = self.page.locator("[role='option'], mat-option").filter(
+                            has_text=re.compile(rf"{re.escape(label)}", re.IGNORECASE)
+                        ).first
+                        if await option.is_visible(timeout=500):
+                            model_option = option
+                            break
+                        fallback_opt = self.page.get_by_text(label, exact=False).last
+                        if await fallback_opt.is_visible(timeout=500):
+                            model_option = fallback_opt
+                            break
+
+                    if model_option is not None:
+                        await model_option.click(force=True, timeout=2000)
+                        await asyncio.sleep(0.2)
+
+                save_button = await self._find_agent_settings_save_button(panel)
+                if save_button is not None and await save_button.is_visible(timeout=500):
+                    await save_button.click(timeout=2000)
+
+            await self._close_agent_settings_panel(timeout=5.0)
+
         except Exception as exc:
             try:
-                await self.page.keyboard.press("Escape")
+                await self._close_agent_settings_panel(timeout=3.0)
             except Exception:
                 pass
             if await self._is_agent_interface_active():
@@ -1777,6 +1908,11 @@ class GoogleFlowWorker:
 
             # If inside project but page seems stuck on loading / blank screen after 10s, reload once
             elapsed = asyncio.get_event_loop().time() - start_time
+            if elapsed > 3.0:
+                try:
+                    await self._close_agent_settings_panel(timeout=1.0)
+                except Exception:
+                    pass
             if elapsed > 10 and "/project/" in str(self.page.url or ""):
                 title = await self.page.title()
                 if "loading" in title.lower():
@@ -2478,11 +2614,12 @@ class GoogleFlowWorker:
             except (TypeError, ValueError):
                 width = 0
                 height = 0
-            ranked.append((width * height, candidate))
+            is_agent = 1 if str(candidate.get("turnRole") or "").casefold() == "agent" else 0
+            ranked.append((is_agent, width * height, candidate))
         if not ranked:
             return None
-        ranked.sort(key=lambda item: item[0])
-        return ranked[-1][1]
+        ranked.sort(key=lambda item: (item[0], item[1]))
+        return ranked[-1][2]
 
     def _find_new_media_source(
         self,
@@ -3246,14 +3383,30 @@ class GoogleFlowWorker:
 
                     // 1. Scan bubbles if promptIndex was located
                     if (promptIndex >= 0) {
+                        const agentErrorRegex = /(không thành công|vi phạm chính sách|unsuccessful|violates our policy|policy violation|failed to generate|generation failed|bạn đang hỏi quá nhanh|hỏi chậm chút|asking too fast|please slow down|slow down|too many requests|rate limit|hạn mức sử dụng|credit quota|daily quota)/i;
+                        const promptBubble = bubbles[promptIndex];
+                        if (promptBubble) {
+                            const sameBubbleErrorNodes = promptBubble.querySelectorAll(
+                                '.agent-bubble, [role="alert"], .error-message, flow-error-tile'
+                            );
+                            for (const errNode of sameBubbleErrorNodes) {
+                                const errText = normalize(errNode.textContent);
+                                if (agentErrorRegex.test(errText)) {
+                                    error = (errNode.textContent || '').trim();
+                                }
+                            }
+                        }
                         for (let index = promptIndex + 1; index < bubbles.length; index += 1) {
                             const bubble = bubbles[index];
                             if (bubble.querySelector('.user-bubble')) break;
-                            const agent = bubble.querySelector('.agent-bubble');
-                            if (!agent) continue;
-                            const agentText = normalize(agent.textContent);
-                            if (/(không thành công|vi phạm chính sách|unsuccessful|violates our policy|policy violation|failed to generate|generation failed)/i.test(agentText)) {
-                                error = (agent.textContent || '').trim();
+                            const agentNodes = bubble.querySelectorAll(
+                                '.agent-bubble, [role="alert"], .error-message, flow-error-tile'
+                            );
+                            for (const agent of agentNodes) {
+                                const agentText = normalize(agent.textContent);
+                                if (agentErrorRegex.test(agentText)) {
+                                    error = (agent.textContent || '').trim();
+                                }
                             }
                             const nodes = bubble.querySelectorAll(
                                 'img[src], img[srcset], [data-image-url], [data-media-url], ' +
@@ -3309,9 +3462,7 @@ class GoogleFlowWorker:
             self._last_image_pending_detected = bool(candidates.get("hasPending"))
             error_text = str(candidates.get("error") or "").strip()
             if error_text and _is_valid_flow_error_text(error_text):
-                raise FlowGenerationError(
-                    f"Google Flow báo lỗi khi tạo image: {error_text}"
-                )
+                raise _classify_flow_error(error_text, media_type="image")
             candidates = candidates.get("candidates") or []
         else:
             self._last_image_pending_detected = False
@@ -3321,7 +3472,8 @@ class GoogleFlowWorker:
             if not isinstance(candidate, dict):
                 continue
             match_scope = str(candidate.get("matchScope") or "").strip()
-            if match_scope not in {"prompt_turn", "request_marker"}:
+            turn_role = str(candidate.get("turnRole") or "").strip()
+            if match_scope not in {"prompt_turn", "request_marker"} and turn_role not in {"agent", "canvas"}:
                 logger.warning(
                     "flow_generation media=image state=late_output_unverified "
                     "project=%s asset=%s",
@@ -3453,9 +3605,10 @@ class GoogleFlowWorker:
         deadline = time.monotonic() + SUBMISSION_ACK_TIMEOUT_SECONDS
         consecutive_activity_reads = 0
         while True:
-            source = await self._resolve_new_media_source(media_type, baseline_keys)
-            if source:
-                return source, "output"
+            if not self._agent_interface_detected:
+                source = await self._resolve_new_media_source(media_type, baseline_keys)
+                if source:
+                    return source, "output"
             if await self._read_generation_activity() and not baseline_activity:
                 consecutive_activity_reads += 1
                 if consecutive_activity_reads >= 2:
@@ -3518,6 +3671,30 @@ class GoogleFlowWorker:
             await self.page.keyboard.insert_text(full_prompt)
         return editor
 
+    async def _pace_prompt_submission(self) -> None:
+        """Enforce a minimum interval between prompt submissions in the same project."""
+        project_key = str(self._project_id() or "__default__")
+        last_submitted = float(
+            self._session_last_prompt_submitted_at.get(project_key) or 0.0
+        )
+        if last_submitted > 0.0:
+            elapsed = time.monotonic() - last_submitted
+            if 0.0 <= elapsed < PROMPT_MIN_INTERVAL_SECONDS:
+                wait_seconds = min(
+                    PROMPT_MIN_INTERVAL_SECONDS,
+                    PROMPT_MIN_INTERVAL_SECONDS - elapsed,
+                )
+                logger.info(
+                    "flow_generation state=prompt_pacing project=%s wait=%.2fs",
+                    project_key,
+                    wait_seconds,
+                )
+                await asyncio.sleep(wait_seconds)
+
+    def _record_prompt_submission_time(self) -> None:
+        project_key = str(self._project_id() or "__default__")
+        self._session_last_prompt_submitted_at[project_key] = time.monotonic()
+
     async def _submit_prompt_and_wait_for_ack(
         self,
         *,
@@ -3556,6 +3733,7 @@ class GoogleFlowWorker:
                 pass
 
             button = await self._find_prompt_submit_button(editor)
+            await self._pace_prompt_submission()
             method = ""
             if button is not None and (agent_interface or "button" not in attempted_methods):
                 method = "button"
@@ -3604,6 +3782,7 @@ class GoogleFlowWorker:
                 await self.page.keyboard.press("Enter")
 
             attempted_at = time.monotonic()
+            self._record_prompt_submission_time()
             logger.info(
                 "flow_generation media=%s state=submit_attempt project=%s attempt=%d method=%s",
                 media_type,
@@ -3811,9 +3990,17 @@ class GoogleFlowWorker:
                         'hạn mức',
                         'credit quota',
                         'daily quota',
+                        'bạn đang hỏi quá nhanh',
+                        'hỏi chậm chút',
+                        'asking too fast',
+                        'please slow down',
+                        'slow down',
+                        'too many requests',
+                        'rate limit',
                     ];
                     const elements = Array.from(document.querySelectorAll(
                         'flow-error-tile, flow-media-tile, flow-canvas-tile, flow-canvas-item, ' +
+                        'flow-chat-bubble .agent-bubble, flow-chat-bubble [role="alert"], ' +
                         '.error-tile, [data-tile-state="error"], [role="alert"], ' +
                         '.canvas-tile, .message-row, [data-testid*="error" i], .error-message, mat-snack-bar-container'
                     ));
@@ -5995,7 +6182,15 @@ class GoogleFlowWorker:
             now = time.monotonic()
 
             try:
-                source = await self._resolve_new_media_source(media_type, baseline_keys)
+                if media_type == "image" and submitted_prompt:
+                    prompt_source = await self._find_completed_image_for_prompt(submitted_prompt)
+                    if prompt_source:
+                        self._log_generation_event(media_type, "completed", submitted_at)
+                        return prompt_source
+
+                source = ""
+                if not (media_type == "image" and self._agent_interface_detected):
+                    source = await self._resolve_new_media_source(media_type, baseline_keys)
                 is_generating = await self._read_generation_activity()
                 agent_choice = (
                     await self._latest_unanswered_agent_choice()
@@ -6078,6 +6273,8 @@ class GoogleFlowWorker:
                     submitted_at,
                     detail=explicit_error,
                 )
+                if _is_flow_rate_limit_error(explicit_error):
+                    raise _classify_flow_error(explicit_error, media_type=media_type)
                 if _is_flow_agent_limit_error(explicit_error):
                     raise FlowAgentLimitReached(
                         f"Google Flow đã đạt giới hạn tương tác của Tác nhân (Flow Agent): {explicit_error}"
@@ -6102,11 +6299,14 @@ class GoogleFlowWorker:
                     start_logged = True
             elif not generation_started:
                 if now >= start_deadline:
-                    source = await self._resolve_new_media_source(
-                        media_type,
-                        baseline_keys,
-                        recover=True,
-                    )
+                    if media_type == "image" and self._agent_interface_detected:
+                        source = await self._find_completed_image_for_prompt(submitted_prompt) if submitted_prompt else ""
+                    else:
+                        source = await self._resolve_new_media_source(
+                            media_type,
+                            baseline_keys,
+                            recover=True,
+                        )
                     if source:
                         self._log_generation_event(media_type, "completed", submitted_at)
                         return source
@@ -6132,11 +6332,14 @@ class GoogleFlowWorker:
                 if idle_since is None:
                     idle_since = now
                 elif now - idle_since >= GENERATION_IDLE_GRACE_SECONDS:
-                    source = await self._resolve_new_media_source(
-                        media_type,
-                        baseline_keys,
-                        recover=True,
-                    )
+                    if media_type == "image" and self._agent_interface_detected:
+                        source = await self._find_completed_image_for_prompt(submitted_prompt) if submitted_prompt else ""
+                    else:
+                        source = await self._resolve_new_media_source(
+                            media_type,
+                            baseline_keys,
+                            recover=True,
+                        )
                     if source:
                         self._log_generation_event(media_type, "completed", submitted_at)
                         return source
@@ -6159,11 +6362,14 @@ class GoogleFlowWorker:
                     )
 
             if now >= hard_deadline:
-                source = await self._resolve_new_media_source(
-                    media_type,
-                    baseline_keys,
-                    recover=True,
-                )
+                if media_type == "image" and self._agent_interface_detected:
+                    source = await self._find_completed_image_for_prompt(submitted_prompt) if submitted_prompt else ""
+                else:
+                    source = await self._resolve_new_media_source(
+                        media_type,
+                        baseline_keys,
+                        recover=True,
+                    )
                 if source:
                     self._log_generation_event(media_type, "completed", submitted_at)
                     return source
@@ -6311,7 +6517,16 @@ class GoogleFlowWorker:
         )
         if reconcile_only or intent_requires_reconciliation:
             canvas_errors = await self._get_existing_image_error_texts()
-            for err in canvas_errors:
+            snackbar_error = ""
+            try:
+                snackbar_error = await self._get_snackbar_error()
+            except Exception:
+                snackbar_error = ""
+            all_reconcile_errors = list(canvas_errors) + ([snackbar_error] if snackbar_error else [])
+            for err in all_reconcile_errors:
+                if _is_flow_rate_limit_error(err):
+                    logger.warning("flow_image rate limit detected during reconciliation: %s", err)
+                    raise _classify_flow_error(err, media_type="image")
                 if _is_flow_agent_limit_error(err):
                     logger.warning("flow_image agent limit reached during reconciliation: %s", err)
                     raise FlowAgentLimitReached(
@@ -6442,18 +6657,42 @@ class GoogleFlowWorker:
             return immediate_source
         if submit_only:
             canvas_errors = await self._get_existing_image_error_texts()
+            snackbar_error = ""
+            try:
+                snackbar_error = await self._get_snackbar_error()
+            except Exception:
+                snackbar_error = ""
             new_errors = [err for err in canvas_errors if err not in initial_error_texts]
+            if snackbar_error and snackbar_error not in initial_error_texts:
+                new_errors.append(snackbar_error)
             for err in new_errors:
+                if _is_flow_rate_limit_error(err):
+                    self._last_generation_receipt = {}
+                    logger.warning("flow_image rate limit detected after submission: %s", err)
+                    raise _classify_flow_error(err, media_type="image")
                 if _is_flow_agent_limit_error(err):
+                    self._last_generation_receipt = {}
                     logger.warning("flow_image agent limit reached after submission: %s", err)
                     raise FlowAgentLimitReached(
                         f"Google Flow đã đạt giới hạn tương tác của Tác nhân (Flow Agent): {err}"
                     )
                 if _is_flow_image_credit_exhausted_error(err):
+                    self._last_generation_receipt = {}
                     logger.warning("flow_image credit quota exhausted after submission: %s", err)
                     raise FlowImageCreditExhausted(
                         f"Google Flow đã xác nhận hết hạn mức tạo ảnh (Nano Banana): {err}"
                     )
+            if self._agent_interface_detected:
+                try:
+                    immediate_turn_source = await self._find_completed_image_for_prompt(
+                        full_prompt
+                    )
+                except FlowGenerationError:
+                    self._last_generation_receipt = {}
+                    raise
+                if immediate_turn_source:
+                    self._log_generation_event("image", "completed", submitted_at)
+                    return immediate_turn_source
             raise FlowImagePending(
                 "Google Flow đã nhận yêu cầu ảnh; sẽ đối soát kết quả theo request.",
                 receipt=receipt,
@@ -6465,6 +6704,7 @@ class GoogleFlowWorker:
             initial_error_texts=initial_error_texts,
             submitted_at=submitted_at,
             timeout_seconds=IMAGE_GENERATION_TIMEOUT_SECONDS,
+            submitted_prompt=full_prompt,
         )
 
     async def download_image(self, asset_url: str, save_path: str):

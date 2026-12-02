@@ -17,6 +17,7 @@ from typing import Any, Callable
 import urllib.parse
 import urllib.request
 
+from nexus_engine.services import human_behavior as hb
 from nexus_engine.services.gpm_service import (
     open_tab_in_running_gpm_process,
     start_gpm_profile,
@@ -99,7 +100,7 @@ async def _wait_for_target_comment_thread(
         if remaining <= 0:
             break
         try:
-            await asyncio.wait_for(
+            scroll_delta = await asyncio.wait_for(
                 page.evaluate(
                     """(targetSelector) => {
                         const target = document.querySelector(targetSelector);
@@ -109,36 +110,35 @@ async def _wait_for_target_comment_thread(
                         if (target && target.closest(
                             'ytd-comment-thread-renderer, ytd-comment-view-model'
                         )) {
-                            target.scrollIntoView({block: 'center', inline: 'nearest'});
-                            return;
+                            const rect = target.getBoundingClientRect();
+                            if (rect.top >= viewport * 0.15 && rect.top <= viewport * 0.75) {
+                                return 0;
+                            }
+                            return Math.round(rect.top - viewport * 0.35);
                         }
                         if (comments) {
                             const rect = comments.getBoundingClientRect();
                             if (rect.width > 0 && rect.height > 0) {
-                                comments.scrollIntoView({block: 'center', inline: 'nearest'});
-                                return;
+                                if (rect.top >= 0 && rect.top <= viewport * 0.65) {
+                                    return Math.max(260, Math.floor(viewport * 0.45));
+                                }
+                                return Math.round(rect.top - viewport * 0.25);
                             }
                         }
-                        const step = Math.max(480, Math.floor(viewport * 0.8));
-                        const maxScroll = Math.max(
-                            0,
-                            document.documentElement.scrollHeight - viewport
-                        );
-                        window.scrollTo({
-                            top: Math.min(maxScroll, window.scrollY + step),
-                            behavior: 'instant',
-                        });
+                        return Math.max(420, Math.floor(viewport * 0.72));
                     }""",
                     target_selector,
                 ),
                 timeout=max(0.1, min(2.0, remaining)),
             )
+            if isinstance(scroll_delta, (int, float)) and abs(float(scroll_delta)) > 5.0:
+                await hb.async_human_scroll(page, float(scroll_delta))
         except Exception as exc:
             last_error = exc
 
         remaining = deadline - time.monotonic()
         if remaining > 0:
-            await asyncio.sleep(min(0.35, remaining))
+            await asyncio.sleep(min(hb.sample_human_delay(0.25, 0.55), remaining))
 
     page_state = await _collect_comment_page_state(page)
     markers = [str(marker) for marker in page_state.get("markers") or [] if marker]
@@ -314,36 +314,26 @@ async def human_type_text(
     min_delay_ms: int = 45,
     max_delay_ms: int = 120,
     hesitation_probability: float = 0.08,
-    review_pause_range: tuple[float, float] = (2.0, 4.0),
+    typo_probability: float = 0.0,
+    review_pause_range: tuple[float, float] = (1.2, 3.4),
 ) -> None:
     """Type text into an editable element with human-like keystroke variance and pauses."""
     clean_text = str(text or "").strip()
     if not clean_text or element is None:
         return
 
-    try:
-        if hasattr(element, "scroll_into_view_if_needed"):
-            await element.scroll_into_view_if_needed()
-        if hasattr(element, "click"):
-            await element.click()
-    except Exception:
-        pass
-    await asyncio.sleep(random.uniform(0.6, 1.2))
-
-    max_keystrokes = len(clean_text) + 20
-    keystroke_count = 0
-    for char in clean_text:
-        keystroke_count += 1
-        if keystroke_count > max_keystrokes:
-            break
-        delay = random.randint(min_delay_ms, max_delay_ms)
-        await element.type(char, delay=delay)
-        if random.random() < hesitation_probability:
-            await asyncio.sleep(random.uniform(0.2, 0.55))
-
-    pause_min, pause_max = review_pause_range
-    if pause_max > 0:
-        await asyncio.sleep(random.uniform(max(0.5, pause_min), max(pause_min, pause_max)))
+    await hb.async_human_type(
+        page,
+        element,
+        clean_text,
+        min_delay_ms=min_delay_ms,
+        max_delay_ms=max_delay_ms,
+        hesitation_probability=hesitation_probability,
+        typo_probability=typo_probability,
+        clear_existing=False,
+        click_first=True,
+        review_pause_range=review_pause_range,
+    )
 
 
 async def _is_page_closed(page: Any) -> bool:
@@ -372,7 +362,7 @@ async def simulate_pre_comment_dwell(
     if await _is_page_closed(page):
         return 0.0
 
-    target_dwell = random.uniform(max(1.0, min_seconds), max(min_seconds, max_seconds))
+    target_dwell = hb.sample_human_delay(max(1.0, min_seconds), max(min_seconds, max_seconds))
     logger.info("Chờ tự nhiên trước khi bình luận: %.1f giây", target_dwell)
     if progress_callback:
         try:
@@ -392,7 +382,7 @@ async def simulate_pre_comment_dwell(
         if await _is_page_closed(page):
             break
 
-        slice_duration = min(random.uniform(2.5, 5.0), max(0.5, target_dwell - (time.monotonic() - start_time)))
+        slice_duration = min(hb.sample_human_delay(2.2, 4.8), max(0.4, target_dwell - (time.monotonic() - start_time)))
         if slice_duration <= 0.2:
             break
 
@@ -401,10 +391,10 @@ async def simulate_pre_comment_dwell(
             if action_roll < 0.35:
                 x = random.randint(250, 750)
                 y = random.randint(250, 550)
-                await page.mouse.move(x, y, steps=random.randint(5, 12))
+                await hb.async_move_mouse(page, x, y)
             elif action_roll < 0.60:
                 delta_y = random.choice([random.randint(80, 220), -random.randint(60, 160)])
-                await page.mouse.wheel(0, delta_y)
+                await hb.async_human_scroll(page, delta_y)
         except Exception:
             pass
 
@@ -425,7 +415,7 @@ async def simulate_post_comment_retention(
     if await _is_page_closed(page):
         return 0.0
 
-    target_retention = random.uniform(max(5.0, min_seconds), max(min_seconds, max_seconds))
+    target_retention = hb.sample_human_delay(max(5.0, min_seconds), max(min_seconds, max_seconds))
     logger.info("Lưu lại trang và xem tiếp video sau khi bình luận: %.1f giây", target_retention)
     if progress_callback:
         try:
@@ -442,8 +432,9 @@ async def simulate_post_comment_retention(
     last_report_time = start_time
 
     try:
-        await page.mouse.wheel(0, -random.randint(300, 600))
-        await asyncio.sleep(1.0)
+        if random.random() < 0.78:
+            await hb.async_human_scroll(page, -random.randint(280, 580))
+            await asyncio.sleep(hb.sample_human_delay(0.7, 1.5))
     except Exception:
         pass
 
@@ -465,7 +456,7 @@ async def simulate_post_comment_retention(
             except Exception:
                 pass
 
-        slice_duration = min(random.uniform(4.0, 8.0), max(0.5, target_retention - (now - start_time)))
+        slice_duration = min(hb.sample_human_delay(3.5, 7.5), max(0.5, target_retention - (now - start_time)))
         if slice_duration <= 0.3:
             break
 
@@ -474,10 +465,10 @@ async def simulate_post_comment_retention(
             if action_roll < 0.40:
                 x = random.randint(300, 900)
                 y = random.randint(200, 500)
-                await page.mouse.move(x, y, steps=random.randint(6, 15))
+                await hb.async_move_mouse(page, x, y)
             elif action_roll < 0.65:
                 delta_y = random.choice([random.randint(40, 120), -random.randint(40, 120)])
-                await page.mouse.wheel(0, delta_y)
+                await hb.async_human_scroll(page, delta_y)
         except Exception:
             pass
 
@@ -555,8 +546,8 @@ async def post_comment_reply_via_gpm(
                             aria_pressed = str(await heart_btn.get_attribute("aria-pressed") or "").casefold()
                             # If not already hearted (e.g. not "Bỏ thả tim" / "Remove heart")
                             if aria_pressed != "true" and "bỏ" not in aria_label and "remove" not in aria_label and "unheart" not in aria_label:
-                                await heart_btn.click()
-                                await asyncio.sleep(0.5)
+                                await hb.async_human_click(page, heart_btn)
+                                await asyncio.sleep(hb.sample_human_delay(0.45, 1.15))
                                 hearted = True
                                 logger.info("Đã thả tim cho bình luận %s qua GPM CDP", clean_comment_id)
                             else:
@@ -572,8 +563,8 @@ async def post_comment_reply_via_gpm(
                         "#reply-button-end button, ytd-button-renderer#reply-button-end button, button[aria-label*='Trả lời' i], button[aria-label*='Phản hồi' i], button[aria-label*='Reply' i]"
                     )
                 if reply_btn:
-                    await reply_btn.click()
-                    await asyncio.sleep(0.5)
+                    await hb.async_human_click(page, reply_btn)
+                    await asyncio.sleep(hb.sample_human_delay(0.45, 1.05))
                 else:
                     raise GpmAutomationError(
                         "Không tìm thấy nút Trả lời trong bình luận mục tiêu đã xác minh."
@@ -592,7 +583,14 @@ async def post_comment_reply_via_gpm(
                         progress_callback("Đang soạn câu trả lời theo tốc độ người thật...")
                     except Exception:
                         pass
-                await human_type_text(page, editable, comment_text)
+                review_range = (0.8, 2.0) if len(comment_text) < 60 else (1.4, 3.6)
+                await human_type_text(
+                    page,
+                    editable,
+                    comment_text,
+                    typo_probability=0.015,
+                    review_pause_range=review_range,
+                )
 
                 submit_button = await page.wait_for_selector(
                     "ytd-comment-reply-dialog-renderer #submit-button button, #reply-dialog #submit-button button, #submit-button button, ytd-button-renderer#submit-button",
@@ -601,8 +599,8 @@ async def post_comment_reply_via_gpm(
                 if not submit_button:
                     raise GpmAutomationError("Không tìm thấy nút gửi câu trả lời bình luận.")
 
-                await submit_button.click()
-                await asyncio.sleep(2.0)
+                await hb.async_human_click(page, submit_button)
+                await asyncio.sleep(hb.sample_human_delay(1.6, 3.2))
 
             else:
                 # Top-level comment fallback when comment_id is empty
@@ -613,8 +611,8 @@ async def post_comment_reply_via_gpm(
                 if not input_box:
                     raise GpmAutomationError("Không tìm thấy ô nhập bình luận trên trang YouTube.")
 
-                await input_box.click()
-                await asyncio.sleep(0.5)
+                await hb.async_human_click(page, input_box)
+                await asyncio.sleep(hb.sample_human_delay(0.45, 1.05))
 
                 editable = await page.wait_for_selector("#contenteditable-root[contenteditable='true']", timeout=5000)
                 if not editable:
@@ -625,14 +623,21 @@ async def post_comment_reply_via_gpm(
                         progress_callback("Đang soạn bình luận theo tốc độ người thật...")
                     except Exception:
                         pass
-                await human_type_text(page, editable, comment_text)
+                review_range = (0.8, 2.0) if len(comment_text) < 60 else (1.4, 3.6)
+                await human_type_text(
+                    page,
+                    editable,
+                    comment_text,
+                    typo_probability=0.015,
+                    review_pause_range=review_range,
+                )
 
                 submit_button = await page.wait_for_selector("#submit-button button, ytd-button-renderer#submit-button", timeout=5000)
                 if not submit_button:
                     raise GpmAutomationError("Không tìm thấy nút gửi bình luận.")
 
-                await submit_button.click()
-                await asyncio.sleep(2.0)
+                await hb.async_human_click(page, submit_button)
+                await asyncio.sleep(hb.sample_human_delay(1.6, 3.2))
 
             post_dwell_time = 0.0
             if post_comment_dwell:
@@ -724,7 +729,7 @@ async def _visible_pin_menu_action(page: Any) -> tuple[str, Any | None]:
     return "", None
 
 
-async def _open_comment_action_menu(thread: Any) -> None:
+async def _open_comment_action_menu(thread: Any, page: Any = None) -> None:
     menu_button = await thread.query_selector(
         "#action-menu button, ytd-menu-renderer yt-icon-button button, "
         "button[aria-label*='Action menu' i], button[aria-label*='Thao tác' i], "
@@ -732,8 +737,8 @@ async def _open_comment_action_menu(thread: Any) -> None:
     )
     if not menu_button:
         raise GpmAutomationError("Không tìm thấy menu thao tác của bình luận mục tiêu.")
-    await menu_button.click()
-    await asyncio.sleep(0.4)
+    await hb.async_human_click(page, menu_button)
+    await asyncio.sleep(hb.sample_human_delay(0.35, 0.85))
 
 
 async def pin_top_level_comment_via_gpm(
@@ -790,7 +795,15 @@ async def pin_top_level_comment_via_gpm(
                     "already_pinned": True,
                 }
 
-            await _open_comment_action_menu(thread)
+            if not hb._is_mock_object(page):
+                await simulate_pre_comment_dwell(
+                    page,
+                    min_seconds=3.5,
+                    max_seconds=8.5,
+                    progress_callback=progress_callback,
+                )
+
+            await _open_comment_action_menu(thread, page=page)
             action, menu_item = await _visible_pin_menu_action(page)
             if action == "unpin":
                 return {
@@ -803,8 +816,8 @@ async def pin_top_level_comment_via_gpm(
                 raise GpmAutomationError(
                     "Menu bình luận mục tiêu không có thao tác Ghim/Pin."
                 )
-            await menu_item.click()
-            await asyncio.sleep(0.5)
+            await hb.async_human_click(page, menu_item)
+            await asyncio.sleep(hb.sample_human_delay(0.45, 1.10))
 
             dialogs = page.locator(
                 "yt-confirm-dialog-renderer, ytd-confirm-dialog-renderer, tp-yt-paper-dialog"
@@ -824,10 +837,10 @@ async def pin_top_level_comment_via_gpm(
                     "button[aria-label*='Pin' i], button[aria-label*='Ghim' i]"
                 ).first
                 if await confirm.count() and await confirm.is_visible():
-                    await confirm.click()
+                    await hb.async_human_click(page, confirm)
                 break
 
-            await asyncio.sleep(2.0)
+            await asyncio.sleep(hb.sample_human_delay(1.6, 2.8))
             thread = await _wait_for_target_comment_thread(
                 page,
                 clean_comment_id,
@@ -835,7 +848,7 @@ async def pin_top_level_comment_via_gpm(
             )
             pinned = await _comment_thread_is_pinned(thread)
             if not pinned:
-                await _open_comment_action_menu(thread)
+                await _open_comment_action_menu(thread, page=page)
                 action, _ = await _visible_pin_menu_action(page)
                 pinned = action == "unpin"
             if not pinned:

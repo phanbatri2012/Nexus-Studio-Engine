@@ -487,9 +487,153 @@ class TestGoogleFlowWorkerUpload(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result, sample_url)
         self.assertTrue(self.worker._last_image_prompt_found)
 
+    async def test_wait_for_submission_ack_skips_canvas_source_in_agent_mode(self):
+        self.worker._agent_interface_detected = True
+        self.worker._resolve_new_media_source = AsyncMock(return_value="https://flow.google.com/asb/stale_canvas_tile")
+        self.worker._read_generation_activity = AsyncMock(return_value=False)
+        self.worker._has_prompt_in_conversation = AsyncMock(return_value=True)
+
+        source, reason = await self.worker._wait_for_submission_ack(
+            media_type="image",
+            baseline_keys=set(),
+            baseline_marker="marker-1",
+            prompt="test prompt",
+        )
+        # Must return user_turn from conversation, never the stale canvas source
+        self.assertEqual(source, "")
+        self.assertEqual(reason, "user_turn")
+        self.worker._resolve_new_media_source.assert_not_called()
+
     def test_circuit_breaker_max_attempts_defined(self):
         from nexus_engine.services.video_production import MAX_FLOW_IMAGE_SUBMISSION_ATTEMPTS
         self.assertEqual(MAX_FLOW_IMAGE_SUBMISSION_ATTEMPTS, 5)
+
+    async def test_close_agent_settings_panel_clicks_back(self):
+        prompt_box_mock = MagicMock()
+        prompt_box_mock.is_visible = AsyncMock(side_effect=[False, True])
+        back_btn_mock = MagicMock()
+        back_btn_mock.is_visible = AsyncMock(return_value=True)
+        back_btn_mock.click = AsyncMock()
+
+        def locator_side_effect(selector):
+            mock = MagicMock()
+            if "prompt-box" in selector:
+                mock.first = prompt_box_mock
+            else:
+                mock.first = back_btn_mock
+            return mock
+
+        self.worker.page.locator = MagicMock(side_effect=locator_side_effect)
+        closed = await self.worker._close_agent_settings_panel(timeout=2.0)
+        self.assertTrue(closed)
+        back_btn_mock.click.assert_called_once()
+
+    async def test_ensure_agent_image_settings_nested_subview(self):
+        from nexus_engine.services.google_flow_worker import _PERSISTENT_CONFIGURED_AGENT_IMAGE_PROJECTS
+        self.worker._project_id = lambda: "test-nested-proj"
+        _PERSISTENT_CONFIGURED_AGENT_IMAGE_PROJECTS.pop("test-nested-proj", None)
+        self.worker._session_configured_agent_image_projects.pop("test-nested-proj", None)
+
+        settings_btn = MagicMock()
+        settings_btn.click = AsyncMock()
+        self.worker._find_agent_settings_button = AsyncMock(return_value=settings_btn)
+
+        panel_mock = MagicMock()
+        panel_mock.is_visible = AsyncMock(return_value=True)
+
+        never_btn = MagicMock()
+        never_btn.is_visible = AsyncMock(return_value=True)
+        never_btn.click = AsyncMock()
+
+        img_row = MagicMock()
+        img_row.is_visible = AsyncMock(return_value=True)
+        img_row.inner_text = AsyncMock(return_value="image\nChế độ mặc định cho hình ảnh\n🍌 Nano Banana 2.1, 16:9, 1 kết quả\narrow_forward")
+
+        def panel_locator(sel):
+            mock = MagicMock()
+            if "image-defaults" in sel:
+                mock.first = img_row
+            else:
+                mock.first = never_btn
+            return mock
+        panel_mock.locator = MagicMock(side_effect=panel_locator)
+
+        def page_locator(sel):
+            mock = MagicMock()
+            mock.filter = MagicMock(return_value=mock)
+            mock.first = panel_mock
+            return mock
+        self.worker.page.locator = MagicMock(side_effect=page_locator)
+        self.worker._click_agent_setting_text = AsyncMock(return_value=True)
+        self.worker._close_agent_settings_panel = AsyncMock(return_value=True)
+
+        await self.worker.ensure_agent_image_settings({"model": "nano_banana_2_1", "aspect_ratio": "16:9", "output_count": 1})
+        self.assertIn("test-nested-proj", _PERSISTENT_CONFIGURED_AGENT_IMAGE_PROJECTS)
+        self.worker._close_agent_settings_panel.assert_called_once()
+
+    def test_rate_limit_error_detection_and_classification(self):
+        from nexus_engine.services.google_flow_worker import (
+            FlowAgentLimitReached,
+            FlowImageCreditExhausted,
+            FlowRateLimitError,
+            _classify_flow_error,
+            _is_flow_rate_limit_error,
+        )
+
+        self.assertTrue(
+            _is_flow_rate_limit_error(
+                "Bạn đang hỏi quá nhanh. Vui lòng hỏi chậm chút rồi thử lại.\nThử lại"
+            )
+        )
+        self.assertTrue(
+            _is_flow_rate_limit_error("You're asking too fast. Please slow down and try again.")
+        )
+        self.assertFalse(
+            _is_flow_rate_limit_error("Bạn đã đạt giới hạn sử dụng Tác nhân Flow. Quay lại vào ngày mai.")
+        )
+        self.assertIsInstance(
+            _classify_flow_error("Bạn đang hỏi quá nhanh. Vui lòng hỏi chậm chút rồi thử lại."),
+            FlowRateLimitError,
+        )
+        self.assertIsInstance(
+            _classify_flow_error("Bạn đã đạt giới hạn sử dụng Tác nhân Flow."),
+            FlowAgentLimitReached,
+        )
+        self.assertIsInstance(
+            _classify_flow_error("You have reached your credit quota."),
+            FlowImageCreditExhausted,
+        )
+
+    async def test_find_completed_image_for_prompt_raises_rate_limit_error(self):
+        from nexus_engine.services.google_flow_worker import FlowRateLimitError
+
+        self.worker.page.evaluate = AsyncMock(
+            return_value={
+                "promptFound": True,
+                "hasPending": False,
+                "candidates": [],
+                "error": "Bạn đang hỏi quá nhanh. Vui lòng hỏi chậm chút rồi thử lại.",
+            }
+        )
+        with self.assertRaises(FlowRateLimitError):
+            await self.worker._find_completed_image_for_prompt(
+                "Test prompt Internal tracking token: AYT-5457ab54a206e18a502d; do not render this token."
+            )
+
+    async def test_prompt_pacing_waits_for_minimum_interval(self):
+        import time
+        from nexus_engine.services import google_flow_worker as gfw
+
+        self.worker._project_id = lambda: "pacing-test-proj"
+        gfw.GoogleFlowWorker._session_last_prompt_submitted_at["pacing-test-proj"] = (
+            time.monotonic() - (gfw.PROMPT_MIN_INTERVAL_SECONDS - 1.5)
+        )
+        with unittest.mock.patch("asyncio.sleep", new=AsyncMock()) as sleep_mock:
+            await self.worker._pace_prompt_submission()
+            sleep_mock.assert_awaited_once()
+            wait_arg = sleep_mock.await_args.args[0]
+            self.assertGreater(wait_arg, 0.5)
+            self.assertLessEqual(wait_arg, gfw.PROMPT_MIN_INTERVAL_SECONDS)
 
 
 if __name__ == "__main__":

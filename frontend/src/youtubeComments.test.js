@@ -55,3 +55,15 @@ test('YouTubeComments enforces extractErrorMessage across all API response handl
   assert.match(commentsSource, /throw new Error\(extractErrorMessage\(data/)
   assert.doesNotMatch(commentsSource, /throw new Error\(data\.detail\s*\|\|/)
 })
+
+test('reconnect-required channels block OAuth actions but preserve manual drafts', () => {
+  assert.match(commentsSource, /channel\.status === 'reconnect_required'/)
+  assert.match(commentsSource, /isCommentChannelReconnectRequired\(comment\)/)
+  assert.match(commentsSource, /Kết nối lại đúng kênh này/)
+  assert.match(commentsSource, /bạn vẫn có thể nhập và lưu bản nháp thủ công/)
+  assert.match(commentsSource, /onClick=\{\(\) => saveDraft\(comment\)\}/)
+})
+
+test('failed jobs label the previous automatic classification without contradiction', () => {
+  assert.match(commentsSource, /comment\.status === 'error' \? 'Phân loại tự động trước đó' : 'Tự động'/)
+})

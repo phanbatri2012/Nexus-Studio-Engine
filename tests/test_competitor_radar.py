@@ -824,8 +824,40 @@ class TestCompetitorRadarScheduling(unittest.TestCase):
                 published_times=off_window_samples,
                 now=now,
             ),
-            20 * 60,
+            60 * 60,
         )
+
+    def test_purge_stale_competitor_scans(self):
+        now = dt.datetime.now(dt.timezone.utc)
+        old_time = (now - dt.timedelta(hours=30)).isoformat()
+        recent_time = (now - dt.timedelta(hours=2)).isoformat()
+        db.create_system_job(
+            job_id="test-old-comp-scan",
+            job_type="competitor_scan",
+            payload={"rule_id": 9999},
+            status="completed",
+            title="Radar: Test Old",
+        )
+        db.update_system_job("test-old-comp-scan", finished_at=old_time)
+        conn = db.sqlite3.connect(str(db.DB_PATH))
+        conn.execute("UPDATE system_jobs SET created_at = ? WHERE id = ?", (old_time, "test-old-comp-scan"))
+        conn.commit()
+        conn.close()
+
+        db.create_system_job(
+            job_id="test-recent-comp-scan",
+            job_type="competitor_scan",
+            payload={"rule_id": 9999},
+            status="completed",
+            title="Radar: Test Recent",
+        )
+
+        pruned = db.purge_stale_competitor_scans(retention_hours=24.0)
+        self.assertGreaterEqual(pruned, 1)
+        self.assertIsNone(db.get_system_job("test-old-comp-scan"))
+        self.assertIsNotNone(db.get_system_job("test-recent-comp-scan"))
+        db.delete_system_job("test-recent-comp-scan")
+
 
     def test_manual_window_overrides_learned_schedule(self):
         now = dt.datetime(2026, 10, 17, 12, 0, tzinfo=dt.timezone.utc)

@@ -18,6 +18,7 @@ from nexus_engine.services import (
     chatgpt_runtime,
     chatgpt_worker,
     database as db,
+    human_behavior as hb,
     security_logging,
     trust_builder_comments,
     trust_builder_safety as safety,
@@ -1157,22 +1158,27 @@ async def run_warmup_session(
                             success=False,
                         )
 
-                    daily_stats = db.get_trust_daily_activity_stats(plan_id, timezone_name)
-                    if warmup_phase == "phase_2_engage" and is_safe_engage and not should_cancel():
-                        daily_like_target = int(plan.get("daily_like_target") or 0)
-                        if daily_stats.get("like_count", 0) < daily_like_target and work_state["pending"]["like"]:
-                            like_status = await action_like_video(page)
-                            like_result = _record_engagement_result(
-                                plan_id=plan_id,
-                                action="like",
-                                result=like_status,
-                                target_url=video_url,
-                                target_title=video_title,
-                            )
-                            session_result["like_status"] = like_result["status"]
-                            session_result["like_reason_code"] = like_result["reason_code"]
-                            if like_result["status"] == ACTION_PERFORMED:
-                                session_result["liked"] = True
+                    async def _maybe_like() -> None:
+                        cur_stats = db.get_trust_daily_activity_stats(plan_id, timezone_name)
+                        if warmup_phase == "phase_2_engage" and is_safe_engage and not should_cancel():
+                            daily_like_target = int(plan.get("daily_like_target") or 0)
+                            if cur_stats.get("like_count", 0) < daily_like_target and work_state["pending"]["like"]:
+                                like_status = await action_like_video(page)
+                                like_result = _record_engagement_result(
+                                    plan_id=plan_id,
+                                    action="like",
+                                    result=like_status,
+                                    target_url=video_url,
+                                    target_title=video_title,
+                                )
+                                session_result["like_status"] = like_result["status"]
+                                session_result["like_reason_code"] = like_result["reason_code"]
+                                if like_result["status"] == ACTION_PERFORMED:
+                                    session_result["liked"] = True
+
+                    like_before_comment = random.random() < 0.55
+                    if like_before_comment:
+                        await _maybe_like()
 
                     daily_stats = db.get_trust_daily_activity_stats(plan_id, timezone_name)
                     persona = str(plan.get("schedule_persona") or "circadian_standard")
@@ -1275,6 +1281,9 @@ async def run_warmup_session(
                                         session_result["commented"] = True
                                         used_comments.add(comment_text)
 
+                    if not like_before_comment:
+                        await _maybe_like()
+
                     daily_stats = db.get_trust_daily_activity_stats(plan_id, timezone_name)
                     can_sub = not require_active or is_engagement_action_favorable("subscribe", persona, timezone_name)
                     if warmup_phase == "phase_2_engage" and is_safe_engage and can_sub and not should_cancel():
@@ -1292,6 +1301,19 @@ async def run_warmup_session(
                             session_result["subscribe_reason_code"] = subscribe_result["reason_code"]
                             if subscribe_result["status"] == ACTION_PERFORMED:
                                 session_result["subscribed"] = True
+
+                    # Occasional organic trailing browse (scroll sidebar / stay briefly) before closing tab
+                    if not hb._is_mock_object(page) and not should_cancel() and random.random() < 0.35:
+                        try:
+                            await hb.async_active_dwell(
+                                page,
+                                8.0,
+                                22.0,
+                                cancel_check=should_cancel,
+                                allow_scroll=True,
+                            )
+                        except Exception:
+                            pass
 
                     preserve_page = False
                 finally:

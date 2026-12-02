@@ -238,7 +238,7 @@ function App() {
   const [audioTaskError, setAudioTaskError] = useState('')
   const [audioRoleStreams, setAudioRoleStreams] = useState(null)
 
-  const isAudioActive = Boolean(isGenAudio || audioStatus === 'pending' || audioStatus === 'processing')
+  const isAudioActive = Boolean(isGenAudio || audioStatus === 'pending' || audioStatus === 'processing' || audioStatus === 'merging')
   const audioPercent = audioSegmentCount > 0
     ? Math.min(100, Math.round((audioCompletedSegments / audioSegmentCount) * 100))
     : 0
@@ -263,7 +263,7 @@ function App() {
     setAudioRoleStreams(task.role_streams || null)
     setAudioTaskVoiceName(task.voice_name || '')
     setAudioTaskProviderId(task.tts_provider_id || 'genmax')
-    setIsGenAudio(status === 'pending' || status === 'processing')
+    setIsGenAudio(status === 'pending' || status === 'processing' || status === 'merging')
   }, [])
   const [renderInfo, setRenderInfo] = useState(null)
   const [isRendering, setIsRendering] = useState(false)
@@ -3704,7 +3704,11 @@ function App() {
                                 {isAudioActive ? (
                                   <div>
                                     <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                                      <span>⏳ Đang tạo audio...</span>
+                                      <span>
+                                        {audioStatus === 'merging' || (audioCompletedSegments === audioSegmentCount && audioSegmentCount > 0)
+                                          ? '🔄 Đang ghép nối âm thanh master...'
+                                          : '⏳ Đang tạo audio...'}
+                                      </span>
                                       <span style={{ fontSize: '0.9em', color: '#fbbf24' }}>
                                         {audioSegmentCount > 0 ? `${audioCompletedSegments}/${audioSegmentCount} đoạn (${audioPercent}%)` : ''}
                                       </span>
@@ -3727,12 +3731,11 @@ function App() {
                                     </div>
                                     {audioRoleStreams && (
                                       <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', fontSize: '0.76em', color: '#94a3b8', marginTop: '2px' }}>
-                                        {audioRoleStreams.MC && (
-                                          <span>🎙️ MC: {audioRoleStreams.MC.completed}/{audioRoleStreams.MC.total} ({audioRoleStreams.MC.percent}%)</span>
-                                        )}
-                                        {audioRoleStreams.KHACH_1 && (
-                                          <span>🗣️ Khách: {audioRoleStreams.KHACH_1.completed}/{audioRoleStreams.KHACH_1.total} ({audioRoleStreams.KHACH_1.percent}%)</span>
-                                        )}
+                                        {Object.values(audioRoleStreams).map((st) => (
+                                          <span key={st.role}>
+                                            {st.role === 'MC' ? '🎙️ MC' : `🗣️ ${st.role === 'KHACH_1' ? 'Khách' : st.role}`}: {st.completed}/{st.total} ({st.percent}%)
+                                          </span>
+                                        ))}
                                       </div>
                                     )}
                                   </div>
@@ -3990,7 +3993,9 @@ function App() {
                                       }}>
                                         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '6px', flexWrap: 'wrap', gap: '6px' }}>
                                           <span style={{ color: '#fbbf24', fontSize: '13px', fontWeight: 'bold', display: 'flex', alignItems: 'center', gap: '6px' }}>
-                                            ⏳ Đang tổng hợp giọng nói AI ({voiceProviderName(audioTaskProviderId || currentVideoProviderId)})...
+                                            {audioStatus === 'merging' || (audioCompletedSegments === audioSegmentCount && audioSegmentCount > 0)
+                                              ? '🔄 Đang ghép nối âm thanh master...'
+                                              : `⏳ Đang tổng hợp giọng nói AI (${voiceProviderName(audioTaskProviderId || currentVideoProviderId)})...`}
                                           </span>
                                           <span style={{ color: '#34d399', fontSize: '13px', fontWeight: 'bold' }}>
                                             {audioSegmentCount > 0 ? `${audioCompletedSegments} / ${audioSegmentCount} đoạn (${audioPercent}%)` : 'Đang xử lý...'}
@@ -4461,28 +4466,34 @@ function App() {
                                       color: '#f39c12'
                                     }}>
                                       <div style={{ fontWeight: 'bold', fontSize: '0.9em', marginBottom: '4px' }}>
-                                        ⚠️ Cảnh báo chất lượng Intro: Toàn bộ video intro đều thất bại (đang dùng ảnh tĩnh)
+                                        {renderInfo?.current_stage === 'flow_reconcile_stalled'
+                                          ? '⚠️ Google Flow tạm dừng: Quá trình đối soát không có ảnh/video mới'
+                                          : '⚠️ Cảnh báo chất lượng Intro: Toàn bộ video intro đều thất bại (đang dùng ảnh tĩnh)'}
                                       </div>
                                       <div style={{ fontSize: '0.82em', color: '#ecf0f1', marginBottom: '8px' }}>
-                                        Hệ thống đã dừng lại chờ bạn duyệt. Bạn có thể thử tạo lại video intro hoặc chấp nhận dùng ảnh tĩnh để tiếp tục dựng MP4.
+                                        {renderInfo?.current_stage === 'flow_reconcile_stalled'
+                                          ? 'Google Flow đã thử đối soát 15 lần liên tiếp mà chưa thu thập thêm media hoàn tất. Đã tạm dừng an toàn để bảo vệ quota; bạn có thể chọn Tiếp tục, Dùng ảnh tĩnh & Dựng ngay hoặc Đổi Canvas mới & Thử lại.'
+                                          : 'Hệ thống đã dừng lại chờ bạn duyệt. Bạn có thể thử tạo lại video intro hoặc chấp nhận dùng ảnh tĩnh để tiếp tục dựng MP4.'}
                                       </div>
                                       <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
-                                        <button
-                                          onClick={() => setIntroRegenDialog({ videoId: currentVideoId, videoTitle: videoTitle || `Video #${currentVideoId}`, keepSuccessful: true, isSubmitting: false, error: '', actionSource: 'review' })}
-                                          disabled={isRendering}
-                                          style={{
-                                            background: 'linear-gradient(135deg, #9b59b6, #8e44ad)',
-                                            color: '#fff',
-                                            border: 'none',
-                                            padding: '4px 12px',
-                                            borderRadius: '4px',
-                                            fontSize: '0.82em',
-                                            fontWeight: 'bold',
-                                            cursor: 'pointer'
-                                          }}
-                                        >
-                                          🔄 Thử tạo lại Video Intro
-                                        </button>
+                                        {renderInfo?.current_stage === 'intro_fallback_review' && (
+                                          <button
+                                            onClick={() => setIntroRegenDialog({ videoId: currentVideoId, videoTitle: videoTitle || `Video #${currentVideoId}`, keepSuccessful: true, isSubmitting: false, error: '', actionSource: 'review' })}
+                                            disabled={isRendering}
+                                            style={{
+                                              background: 'linear-gradient(135deg, #9b59b6, #8e44ad)',
+                                              color: '#fff',
+                                              border: 'none',
+                                              padding: '4px 12px',
+                                              borderRadius: '4px',
+                                              fontSize: '0.82em',
+                                              fontWeight: 'bold',
+                                              cursor: 'pointer'
+                                            }}
+                                          >
+                                            🔄 Thử tạo lại Video Intro
+                                          </button>
+                                        )}
                                         <button
                                           onClick={() => handleIntroReviewDecision('accept_fallback')}
                                           disabled={isRendering}

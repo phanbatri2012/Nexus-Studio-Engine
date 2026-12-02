@@ -15,7 +15,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterable, Optional
 
-from nexus_engine.paths import DATA_DIR, PROJECT_ROOT
+from nexus_engine.paths import DATA_DIR, PROJECT_ROOT, VIENEU_TTS_JOBS_DIR
 from nexus_engine.services import database as db
 
 logger = logging.getLogger(__name__)
@@ -25,6 +25,7 @@ DEFAULT_AUDIO_RETENTION_HOURS = 7.0 * 24.0
 DEFAULT_TEMP_RETENTION_DAYS = 7.0
 DEFAULT_FB_TEMP_RETENTION_HOURS = 24.0
 DEFAULT_OMNIVOICE_RETENTION_HOURS = 24.0
+DEFAULT_VIENEU_RETENTION_HOURS = 24.0
 DEFAULT_BACKUP_RETENTION_DAYS = 30.0
 DEFAULT_MANIFEST_RETENTION_DAYS = 90.0
 
@@ -187,6 +188,7 @@ class SystemCleaner:
         self,
         data_dir: Optional[Path] = None,
         omnivoice_jobs_dir: Optional[Path] = None,
+        vieneu_jobs_dir: Optional[Path] = None,
         project_root: Optional[Path] = None,
         cleanup_scope_root: Optional[Path] = None,
     ):
@@ -200,6 +202,14 @@ class SystemCleaner:
             or self.project_root.parent / "omnivoice" / "data" / "jobs"
         ).resolve()
         self.omnivoice_root = self.omnivoice_jobs_dir.parent.parent
+        self.vieneu_jobs_dir = Path(
+            vieneu_jobs_dir
+            or (
+                self.data_dir / "tts" / "vieneu" / "jobs"
+                if data_dir is not None
+                else VIENEU_TTS_JOBS_DIR
+            )
+        ).resolve()
         self.db_path = self.data_dir / "database.db"
         self.video_artifacts_dir = self.data_dir / "video_artifacts"
         self.renders_dir = self.video_artifacts_dir / "renders"
@@ -215,6 +225,7 @@ class SystemCleaner:
                 self.data_dir,
                 self.omnivoice_jobs_dir,
                 self.omnivoice_root,
+                self.vieneu_jobs_dir,
             )
         )
 
@@ -266,6 +277,7 @@ class SystemCleaner:
             self.data_dir,
             self.omnivoice_jobs_dir,
             self.omnivoice_root,
+            self.vieneu_jobs_dir,
         )
 
     def _path_within_scope(self, path: Path) -> bool:
@@ -647,6 +659,73 @@ class SystemCleaner:
                 self._add_candidate(
                     candidates, summary, category=category, path=path,
                     reason="terminal_omnivoice_job_older_than_retention",
+                )
+
+    def _collect_vieneu_jobs(
+        self,
+        candidates: dict[str, CleanupCandidate],
+        summary: CleanupSummary,
+        *,
+        retention_hours: float,
+    ) -> None:
+        category = "vieneu_jobs"
+        self._category(summary, category)
+        if not self.vieneu_jobs_dir.exists():
+            return
+        cutoff = time.time() - max(0.0, retention_hours) * 3600.0
+        terminal = {"completed", "done", "failed", "error", "canceled", "cancelled"}
+        for job_dir in self.vieneu_jobs_dir.iterdir():
+            if not job_dir.is_dir():
+                continue
+            receipt_path = job_dir / "receipt.json"
+            effective_time = job_dir.stat().st_mtime
+            status = "unknown"
+            if receipt_path.exists():
+                try:
+                    receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+                    effective_time = max(effective_time, receipt_path.stat().st_mtime)
+                    status = "completed"
+                except Exception as exc:
+                    self._category(summary, category).errors.append(
+                        f"vieneu_receipt_skipped:{type(exc).__name__}"
+                    )
+                    continue
+
+            if self.db_path.exists():
+                try:
+                    conn = self._connect_read_only()
+                    job_row = conn.execute(
+                        "SELECT status, updated_at FROM system_jobs WHERE id = ?",
+                        (job_dir.name,),
+                    ).fetchone()
+                    conn.close()
+                    if job_row:
+                        db_status = str(job_row["status"] or "").strip().lower()
+                        status = db_status
+                        effective_time = max(
+                            effective_time, self._parse_timestamp(job_row["updated_at"])
+                        )
+                except Exception as exc:
+                    self._category(summary, category).errors.append(
+                        f"vieneu_db_check_failed:{type(exc).__name__}"
+                    )
+
+            if status not in terminal and status != "unknown":
+                self._protect(
+                    summary, category=category,
+                    size_bytes=0, reason="non_terminal_job",
+                )
+                continue
+            if effective_time >= cutoff:
+                self._protect(
+                    summary, category=category,
+                    size_bytes=0, reason="within_retention",
+                )
+                continue
+            for path in self._iter_files(job_dir):
+                self._add_candidate(
+                    candidates, summary, category=category, path=path,
+                    reason="terminal_vieneu_job_older_than_retention",
                 )
 
     def _collect_segments(
@@ -1156,6 +1235,7 @@ class SystemCleaner:
         self,
         dry_run: bool = False,
         clean_omni: bool = True,
+        clean_vieneu: bool = True,
         clean_segments: bool = True,
         clean_renders: bool = True,
         clean_audio: bool = True,
@@ -1165,6 +1245,7 @@ class SystemCleaner:
         vacuum_db: bool = True,
         render_retention_days: float = DEFAULT_RENDER_RETENTION_DAYS,
         audio_retention_hours: float = DEFAULT_AUDIO_RETENTION_HOURS,
+        vieneu_retention_hours: float = DEFAULT_VIENEU_RETENTION_HOURS,
         manifest_id: str = "",
     ) -> CleanupSummary:
         summary = CleanupSummary(
@@ -1177,6 +1258,7 @@ class SystemCleaner:
                 "temp_retention_days": DEFAULT_TEMP_RETENTION_DAYS,
                 "fb_temp_retention_hours": DEFAULT_FB_TEMP_RETENTION_HOURS,
                 "omnivoice_retention_hours": DEFAULT_OMNIVOICE_RETENTION_HOURS,
+                "vieneu_retention_hours": float(vieneu_retention_hours),
                 "backup_retention_days": DEFAULT_BACKUP_RETENTION_DAYS,
                 "backup_minimum_count": 2,
                 "manifest_retention_days": DEFAULT_MANIFEST_RETENTION_DAYS,
@@ -1223,6 +1305,11 @@ class SystemCleaner:
                 self._collect_omnivoice_jobs(
                     candidates, summary,
                     retention_hours=DEFAULT_OMNIVOICE_RETENTION_HOURS,
+                )
+            if clean_vieneu:
+                self._collect_vieneu_jobs(
+                    candidates, summary,
+                    retention_hours=vieneu_retention_hours,
                 )
             if clean_segments:
                 self._collect_segments(

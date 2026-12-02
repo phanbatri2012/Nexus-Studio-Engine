@@ -183,6 +183,7 @@ _system_cleanup_runs: dict[str, dict[str, Any]] = {}
 SYSTEM_CLEANUP_RUN_HISTORY_LIMIT = 50
 _competitor_radar_stop_event = threading.Event()
 _competitor_radar_thread: threading.Thread | None = None
+_last_competitor_radar_purge_at: float = 0.0
 _tts_preview_sync_locks: dict[str, threading.Lock] = {}
 _tts_preview_sync_locks_guard = threading.Lock()
 _youtube_oauth_states: dict[str, dict] = {}
@@ -3259,6 +3260,7 @@ def sync_youtube_comments(channel_db_id: int):
     channel = db.get_youtube_channel(channel_db_id)
     if not channel:
         raise HTTPException(status_code=404, detail="Không tìm thấy kênh YouTube.")
+    _require_youtube_channel_ready(channel)
     existing_job = next(
         (
             job
@@ -3281,6 +3283,7 @@ def sync_youtube_comments(channel_db_id: int):
 
 @app.post("/api/youtube-comments/draft")
 def draft_youtube_comment_replies(request: CommentIdsRequest):
+    _require_comment_channels_ready(request.comment_ids)
     jobs = _enqueue_comment_draft_jobs(request.comment_ids)
     if not jobs:
         raise HTTPException(
@@ -3293,6 +3296,7 @@ def draft_youtube_comment_replies(request: CommentIdsRequest):
 
 @app.post("/api/youtube-comments/publish")
 def publish_youtube_comment_replies(request: CommentIdsRequest):
+    _require_comment_channels_ready(request.comment_ids)
     jobs = _enqueue_comment_publish_jobs(request.comment_ids)
     if not jobs:
         raise HTTPException(status_code=400, detail="Không có bản nháp hợp lệ để đăng.")
@@ -4252,11 +4256,24 @@ def _sync_batch_audio_task(stored_task: dict, segments: list[dict]) -> dict:
                 raise audio_utils.AudioContentError(
                     "The script changed while audio was being generated."
                 )
+            db.upsert_audio_task(
+                video_id=video_id,
+                request_hash=stored_task["request_hash"],
+                task_id=stored_task["task_id"],
+                status="merging",
+                audio_url="",
+                error="",
+                segments_json=json.dumps(segments, ensure_ascii=False),
+                voice_id=task_voice_id,
+                voice_name=task_voice_name,
+                **task_voice_fields,
+            )
             duration_seconds = audio_utils.merge_audio_segments_to_mp3(
                 sources=segments,
                 output_path=output_path,
                 expected_texts=chunks,
                 pause_between_turns=0.25,
+                skip_if_exists=True,
             )
             audio_utils.validate_spoken_duration(script_for_tts, duration_seconds)
             audio_url = f"http://127.0.0.1:8080/api/audio/{filename}"
@@ -4292,8 +4309,13 @@ def _sync_batch_audio_task(stored_task: dict, segments: list[dict]) -> dict:
 
 
 def _watch_audio_task(video_id: int) -> None:
+    consecutive_errors = 0
+    max_consecutive_errors = 5
+    max_iterations = 240  # Bounded execution: tối đa 2 giờ ở chu kỳ 30s
+    iteration = 0
     try:
-        while True:
+        while iteration < max_iterations:
+            iteration += 1
             video = db.get_video(video_id)
             if (
                 not video
@@ -4302,6 +4324,7 @@ def _watch_audio_task(video_id: int) -> None:
                 return
             try:
                 task = _sync_audio_task(video_id)
+                consecutive_errors = 0
                 if task["status"] in {
                     "completed",
                     "failed",
@@ -4309,11 +4332,53 @@ def _watch_audio_task(video_id: int) -> None:
                 }:
                     return
             except Exception as exc:
+                consecutive_errors += 1
+                error_msg = security_logging.redact_sensitive(exc)
                 print(
-                    f"Audio task sync failed for video {video_id}: {exc}",
+                    f"Audio task sync failed for video {video_id} (lần {consecutive_errors}/{max_consecutive_errors}): {error_msg}",
                     file=sys.stderr,
                 )
-            time.sleep(AUDIO_POLL_INTERVAL_SECONDS)
+                if consecutive_errors >= max_consecutive_errors:
+                    # Ngắt mạch dứt khoát (fail-closed) sau khi vượt ngưỡng retry
+                    stored_task = db.get_audio_task(video_id)
+                    if stored_task and stored_task.get("status") not in {"completed", "failed"}:
+                        db.upsert_audio_task(
+                            video_id=video_id,
+                            request_hash=stored_task.get("request_hash", ""),
+                            task_id=stored_task.get("task_id", ""),
+                            status="failed",
+                            audio_url=stored_task.get("audio_url", ""),
+                            error=f"Đồng bộ audio thất bại liên tiếp {max_consecutive_errors} lần: {error_msg}",
+                            segments_json=stored_task.get("segments_json", ""),
+                            voice_id=stored_task.get("voice_id", ""),
+                            voice_name=stored_task.get("voice_name", ""),
+                            **_stored_voice_persistence_fields(stored_task),
+                        )
+                    return
+
+            # Exponential backoff khi gặp lỗi tạm thời: 30s -> 60s -> 120s -> tối đa 300s
+            delay = (
+                min(AUDIO_POLL_INTERVAL_SECONDS * (2 ** (consecutive_errors - 1)), 300)
+                if consecutive_errors > 0
+                else AUDIO_POLL_INTERVAL_SECONDS
+            )
+            time.sleep(delay)
+
+        # Quá thời hạn tối đa 2 giờ (deadline exceeded)
+        stored_task = db.get_audio_task(video_id)
+        if stored_task and stored_task.get("status") not in {"completed", "failed"}:
+            db.upsert_audio_task(
+                video_id=video_id,
+                request_hash=stored_task.get("request_hash", ""),
+                task_id=stored_task.get("task_id", ""),
+                status="failed",
+                audio_url=stored_task.get("audio_url", ""),
+                error="Thời gian tạo audio vượt quá giới hạn tối đa 2 giờ; job đã dừng an toàn.",
+                segments_json=stored_task.get("segments_json", ""),
+                voice_id=stored_task.get("voice_id", ""),
+                voice_name=stored_task.get("voice_name", ""),
+                **_stored_voice_persistence_fields(stored_task),
+            )
     finally:
         with _audio_watchers_lock:
             _audio_watchers.pop(video_id, None)
@@ -5170,20 +5235,76 @@ ALL_JOB_LABELS = {
 }
 
 
+YOUTUBE_RECONNECT_REQUIRED_MESSAGE = (
+    "Quyền YouTube của kênh cần được cấp lại. "
+    "Hãy vào Kênh & GPM và chọn 'Kết nối lại đúng kênh này'."
+)
+COMMENT_REPLY_FORMAT_FAILURE_MESSAGE = (
+    "ChatGPT trả về sai định dạng sau một lần tự sửa; hãy thử soạn lại."
+)
+
+
+def _require_youtube_channel_ready(channel: dict) -> None:
+    if str(channel.get("status") or "") != "reconnect_required":
+        return
+    title = str(channel.get("title") or "Kênh YouTube").strip()
+    raise HTTPException(
+        status_code=409,
+        detail=f"{title}: {YOUTUBE_RECONNECT_REQUIRED_MESSAGE}",
+    )
+
+
+def _require_comment_channels_ready(comment_ids: list[str]) -> None:
+    blocked_titles: set[str] = set()
+    channel_cache: dict[int, dict | None] = {}
+    for comment in db.get_youtube_comments(list(dict.fromkeys(comment_ids))):
+        channel_db_id = int(comment.get("youtube_channel_id") or 0)
+        if channel_db_id <= 0:
+            continue
+        if channel_db_id not in channel_cache:
+            channel_cache[channel_db_id] = db.get_youtube_channel(channel_db_id)
+        channel = channel_cache[channel_db_id] or {}
+        if str(channel.get("status") or "") == "reconnect_required":
+            blocked_titles.add(str(channel.get("title") or f"Kênh #{channel_db_id}").strip())
+    if blocked_titles:
+        names = ", ".join(sorted(blocked_titles, key=str.casefold))
+        raise HTTPException(
+            status_code=409,
+            detail=f"{names}: {YOUTUBE_RECONNECT_REQUIRED_MESSAGE}",
+        )
+
+
+def _safe_comment_job_error(exc: BaseException) -> str:
+    if isinstance(exc, youtube_comments.YouTubeReconnectRequiredError):
+        message = YOUTUBE_RECONNECT_REQUIRED_MESSAGE
+    elif isinstance(exc, youtube_comments.CommentReplyFormatError):
+        message = COMMENT_REPLY_FORMAT_FAILURE_MESSAGE
+    else:
+        message = "Tác vụ bình luận thất bại."
+    return security_logging.safe_user_error("comment_queue_job", exc, message)
+
+
 def _get_youtube_access_token(channel_db_id: int) -> tuple[dict, str]:
     channel = db.get_youtube_channel(channel_db_id, include_tokens=True)
     if not channel:
         raise youtube_comments.YouTubeCommentsError("Không tìm thấy kênh YouTube.")
-    token = youtube_comments.access_token_for_channel(
-        channel,
-        lambda channel_id, encrypted_token, expiry, oauth_client_id: db.update_youtube_channel(
-            channel_id,
-            access_token_encrypted=encrypted_token,
-            token_expiry=expiry,
-            oauth_client_id=oauth_client_id,
-        ),
-        proxy=channel.get("gpm_proxy_info"),
-    )
+    if str(channel.get("status") or "") == "reconnect_required":
+        raise youtube_comments.YouTubeReconnectRequiredError("reconnect_required")
+    try:
+        token = youtube_comments.access_token_for_channel(
+            channel,
+            lambda channel_id, encrypted_token, expiry, oauth_client_id: db.update_youtube_channel(
+                channel_id,
+                access_token_encrypted=encrypted_token,
+                token_expiry=expiry,
+                oauth_client_id=oauth_client_id,
+                status="connected",
+            ),
+            proxy=channel.get("gpm_proxy_info"),
+        )
+    except youtube_comments.YouTubeReconnectRequiredError:
+        db.update_youtube_channel(channel_db_id, status="reconnect_required")
+        raise
     return channel, token
 
 
@@ -5416,6 +5537,46 @@ def _reconcile_orphaned_drafting_comments() -> int:
     return reconciled
 
 
+def _reconcile_completed_comment_draft_jobs() -> int:
+    """Resolve error/stale comment_draft jobs whose comments already have drafts or replies."""
+    reconciled = 0
+    try:
+        error_jobs = db.list_system_jobs(limit=200, job_type="comment_draft", statuses=["error"])
+    except Exception as exc:
+        logger.warning("Không thể đọc danh sách comment_draft lỗi để đồng bộ: %s", exc)
+        return 0
+
+    for job in error_jobs:
+        payload = dict(job.get("payload") or {})
+        cids = [
+            str(cid or "").strip()
+            for cid in payload.get("comment_ids") or []
+            if str(cid or "").strip()
+        ]
+        if not cids:
+            continue
+        comments = db.get_youtube_comments(cids)
+        if not comments:
+            continue
+        all_done = all(
+            c.get("status") in {"draft_ready", "review_required", "replied", "skipped"}
+            or c.get("draft_reply")
+            or c.get("reply_youtube_id")
+            for c in comments
+        )
+        if all_done:
+            db.update_system_job(
+                job["id"],
+                status="done",
+                progress=f"Đã xử lý xong {len(comments)} bình luận (bản thảo / bỏ qua)",
+                result_json={"drafted": len(comments), "already_drafted": True},
+                finished_at=db.utc_now(),
+                error="",
+            )
+            reconciled += 1
+    return reconciled
+
+
 def _enqueue_comment_publish_jobs(comment_ids: list[str]) -> list[dict]:
     jobs = []
     for comment in db.get_youtube_comments(
@@ -5630,6 +5791,26 @@ def _execute_comment_draft_job(job: dict) -> bool:
     if not comments:
         raise RuntimeError("Các bình luận của job không còn tồn tại.")
 
+    already_completed = [
+        c
+        for c in comments
+        if (
+            c.get("status") in {"draft_ready", "review_required", "replied", "skipped"}
+            or c.get("draft_reply")
+            or c.get("reply_youtube_id")
+        )
+    ]
+    if len(already_completed) == len(comments):
+        db.update_system_job(
+            job["id"],
+            status="done",
+            progress=f"Đã có sẵn {len(already_completed)} câu trả lời bản thảo",
+            result_json={"drafted": len(already_completed), "already_drafted": True},
+            finished_at=db.utc_now(),
+            error="",
+        )
+        return True
+
     # Re-check YouTube immediately before spending a ChatGPT turn.  This also
     # protects old queued jobs when the owner answered manually after the last
     # channel sync.
@@ -5640,9 +5821,20 @@ def _execute_comment_draft_job(job: dict) -> bool:
             continue
         channel_db_id = int(comment["youtube_channel_id"])
         if channel_db_id not in channel_credentials:
-            channel_credentials[channel_db_id] = _get_youtube_access_token(channel_db_id)
+            try:
+                channel_credentials[channel_db_id] = _get_youtube_access_token(channel_db_id)
+            except Exception as token_err:
+                logger.warning(
+                    "Không thể kiểm tra phản hồi YouTube cho kênh %s trước khi soạn: %s",
+                    channel_db_id,
+                    token_err,
+                )
+                channel_credentials[channel_db_id] = ({}, "")
         channel, access_token = channel_credentials[channel_db_id]
-        if not _reconcile_existing_youtube_reply(comment, channel, access_token):
+        if channel and access_token:
+            if not _reconcile_existing_youtube_reply(comment, channel, access_token):
+                unanswered_comments.append(comment)
+        else:
             unanswered_comments.append(comment)
     comments = unanswered_comments
     if not comments:
@@ -6368,15 +6560,15 @@ def _comment_queue_worker() -> None:
                                     error="",
                                 )
                         continue
-                safe_error = security_logging.safe_user_error(
-                    "comment_queue_job",
-                    exc,
-                    "Tác vụ bình luận thất bại.",
-                )
+                safe_error = _safe_comment_job_error(exc)
                 if latest and latest.get("status") == "running":
                     if (
                         job.get("job_type") == "comment_sync"
                         and bool((job.get("payload") or {}).get("automatic"))
+                        and not isinstance(
+                            exc,
+                            youtube_comments.YouTubeReconnectRequiredError,
+                        )
                     ):
                         # Automatic sync must not create a fresh failed job every
                         # minute while YouTube or the local network is unhealthy.
@@ -6703,6 +6895,7 @@ def resume_background_jobs() -> None:
             recovered_browser_jobs,
         )
     _reconcile_active_comment_draft_job_duplicates()
+    _reconcile_completed_comment_draft_jobs()
     orphaned_drafting = _reconcile_orphaned_drafting_comments()
     if orphaned_drafting:
         logger.info(
@@ -10303,8 +10496,15 @@ def _enqueue_due_competitor_scans() -> int:
 
 
 def _competitor_radar_scheduler() -> None:
+    global _last_competitor_radar_purge_at
     while not _competitor_radar_stop_event.wait(60):
         try:
+            now_ts = time.time()
+            if now_ts - _last_competitor_radar_purge_at >= 3600:
+                _last_competitor_radar_purge_at = now_ts
+                pruned = db.purge_stale_competitor_scans(retention_hours=24.0)
+                if pruned > 0:
+                    logger.info("Auto-purged %d stale competitor_scan system jobs", pruned)
             if not (
                 _production_coordinator.status().get("ready")
                 and _publish_coordinator.status().get("ready")
@@ -11008,9 +11208,9 @@ def get_competitor_qc_report(video_id: int):
 
 _production_coordinator = production_coordinator_service.ProductionCoordinator(
     {
+        "video_qc": _execute_video_qc_job,
         "visual_scene_plan": _execute_visual_scene_plan_job,
         "video_render": _execute_video_render_job,
-        "video_qc": _execute_video_qc_job,
     },
     error_handler=_handle_production_job_error,
 )
@@ -11360,7 +11560,41 @@ def _reset_flow_terminal_scenes_for_manual_retry(video_id: int) -> int:
             "Không tìm thấy cảnh ảnh Flow lỗi hợp lệ để thử lại. "
             "Hãy tải lại trạng thái hoặc dùng ‘Tạo lại từ cảnh…’."
         )
-    for artifact_type, artifact in terminal_artifacts:
+    terminal_types = {artifact_type for artifact_type, _artifact in terminal_artifacts}
+    artifacts_to_reset = list(terminal_artifacts)
+    max_attempts = getattr(video_production, "MAX_FLOW_IMAGE_SUBMISSION_ATTEMPTS", 5)
+    max_rate_limit_retries = len(
+        getattr(
+            video_production,
+            "FLOW_IMAGE_RATE_LIMIT_RETRY_DELAYS_SECONDS",
+            (60.0, 120.0, 240.0),
+        )
+    )
+    for artifact_type, artifact in db.list_latest_video_artifacts(
+        video_id, ("scene:",)
+    ).items():
+        if artifact_type in terminal_types:
+            continue
+        if artifact.get("status") not in {"queued", "retry_wait"}:
+            continue
+        metadata = artifact.get("metadata") or {}
+        try:
+            sub_count = int(
+                metadata.get("submission_count")
+                if metadata.get("submission_count") is not None
+                else metadata.get("generation_attempt")
+                or 0
+            )
+        except (TypeError, ValueError, OverflowError):
+            sub_count = 0
+        try:
+            rate_limit_count = int(metadata.get("rate_limit_retry_count") or 0)
+        except (TypeError, ValueError, OverflowError):
+            rate_limit_count = 0
+        if sub_count >= max_attempts or rate_limit_count >= max_rate_limit_retries:
+            artifacts_to_reset.append((artifact_type, artifact))
+
+    for artifact_type, artifact in artifacts_to_reset:
         metadata = dict(artifact.get("metadata") or {})
         try:
             retry_epoch = max(0, int(metadata.get("manual_retry_epoch") or 0)) + 1
@@ -11381,6 +11615,7 @@ def _reset_flow_terminal_scenes_for_manual_retry(video_id: int) -> int:
                 "submission_count": 0,
                 "generation_attempt": 0,
                 "transient_retry_count": 0,
+                "rate_limit_retry_count": 0,
                 "perceptual_duplicate_retries": 0,
                 "safe_prompt_used": False,
                 "flow_receipt": None,
@@ -11400,7 +11635,7 @@ def _reset_flow_terminal_scenes_for_manual_retry(video_id: int) -> int:
             mime_type=str(artifact.get("mime_type") or "image/png"),
             metadata=metadata,
         )
-    return len(terminal_artifacts)
+    return len(artifacts_to_reset)
 
 
 def _resume_flow_media_job(job: dict) -> dict:
@@ -11421,7 +11656,8 @@ def _resume_flow_media_job(job: dict) -> dict:
     attention_required = str(result.get("attention_required") or "")
     update_fields: dict[str, object] = {"error": ""}
     if attention_required == "flow_image_generation":
-        _reset_flow_terminal_scenes_for_manual_retry(video_id)
+        if _flow_terminal_scene_artifacts(video_id):
+            _reset_flow_terminal_scenes_for_manual_retry(video_id)
         payload = dict(job.get("payload") or {})
         payload["force_new_project"] = False
         payload["force_new_flow_project"] = False
@@ -12835,9 +13071,13 @@ def _system_job_center_item(job: dict, queue_position: int | None, *, hydrate: b
                 len(YOUTUBE_RECOVERY_DELAYS_SECONDS)
                 if job_type in {"youtube_upload", "youtube_publish"}
                 else (
-                    len(VIDEO_RECOVERY_DELAYS_SECONDS)
-                    if job_type == "video_generation"
-                    else 0
+                    full_movie_thumbnail_pipeline.MAX_CHATGPT_RECOVERIES
+                    if job_type == full_movie_thumbnail_worker.JOB_TYPE
+                    else (
+                        len(VIDEO_RECOVERY_DELAYS_SECONDS)
+                        if job_type == "video_generation"
+                        else 0
+                    )
                 )
             )
         ),
@@ -13114,24 +13354,52 @@ def _hydrate_job_center_items(items: list[dict]) -> list[dict]:
 
 def _audio_job_center_item(task: dict) -> dict:
     provider_id = task.get("tts_provider_id") or "genmax"
-    provider_name = "OmniVoice" if provider_id == "omnivoice" else "Genmax"
+    if provider_id == "omnivoice":
+        provider_name = "OmniVoice"
+    elif provider_id == "vieneu":
+        provider_name = "VieNeu-TTS"
+    else:
+        provider_name = "Genmax"
     status_map = {
         "queued": "queued",
         "pending": "queued",
         "processing": "running",
+        "merging": "running",
         "completed": "done",
         "failed": "error",
         "interrupted": "error",
     }
     status = status_map.get(task.get("status"), task.get("status", "error"))
-    progress_map = {
-        "queued": f"Đang chờ {provider_name}",
-        "pending": f"Đang chờ {provider_name}",
-        "processing": f"{provider_name} đang tạo audio",
-        "completed": "Audio hoàn thành",
-        "failed": "Tạo audio thất bại",
-        "interrupted": "Audio bị gián đoạn",
-    }
+    segments = _get_audio_segments(task)
+    total_segments = len(segments)
+    completed_segments = sum(1 for s in segments if s.get("status") == "completed")
+
+    raw_status = str(task.get("status") or "").lower()
+    if raw_status == "merging" or (completed_segments == total_segments and total_segments > 0 and status == "running"):
+        progress_text = f"Đang ghép nối âm thanh master ({total_segments} đoạn)..."
+    elif status == "running" and total_segments > 0:
+        role_streams = _compute_role_streams(segments, task.get("video_id", 0))
+        if len(role_streams) > 1:
+            role_summaries = [
+                f"{'Khách' if r == 'KHACH_1' else r}: {st['completed']}/{st['total']}"
+                for r, st in role_streams.items()
+            ]
+            progress_text = f"Đang tạo: {' · '.join(role_summaries)} (Tổng {completed_segments}/{total_segments} đoạn)"
+        else:
+            progress_text = f"{provider_name} đang tạo audio ({completed_segments}/{total_segments} đoạn)"
+    elif status == "done":
+        progress_text = "Audio hoàn thành"
+    elif status == "error":
+        error_msg = str(task.get("error") or "")
+        progress_text = f"Tạo audio thất bại{f': {error_msg[:60]}' if error_msg else ''}"
+    elif status == "queued":
+        progress_text = f"Đang chờ {provider_name}"
+    else:
+        progress_text = f"{provider_name} đang tạo audio"
+
+    can_cancel = status in {"queued", "running"}
+    can_retry = status in {"error", "failed"}
+
     return {
         "id": f"audio:{task['video_id']}",
         "raw_id": str(task["video_id"]),
@@ -13142,7 +13410,7 @@ def _audio_job_center_item(task: dict) -> dict:
         "original_title": task.get("original_title", ""),
         "generated_title": task.get("generated_title", ""),
         "video_url": task.get("video_url", ""),
-        "progress": progress_map.get(task.get("status"), task.get("status", "")),
+        "progress": progress_text,
         "error": task.get("error", ""),
         "video_id": task["video_id"],
         "voice_id": task.get("voice_id", ""),
@@ -13152,8 +13420,8 @@ def _audio_job_center_item(task: dict) -> dict:
         "created_at": task.get("created_at", ""),
         "updated_at": task.get("updated_at", ""),
         "started_at": task.get("started_at", "") or task.get("created_at", ""),
-        "can_cancel": False,
-        "can_retry": False,
+        "can_cancel": can_cancel,
+        "can_retry": can_retry,
     }
 
 
@@ -13427,6 +13695,7 @@ def _collect_job_center_items(
 
         if not normalized_type:
             system_jobs = db.list_system_jobs(limit=None, job_type=None, statuses=statuses, include_json=include_json)
+            system_jobs = [j for j in system_jobs if j.get("job_type") != vieneu_tts_worker.JOB_TYPE]
         else:
             system_jobs = []
             for st in requested_system_types:
@@ -13743,6 +14012,26 @@ def _run_system_job_center_action(
     *,
     kick_queues: bool,
 ) -> dict:
+    if str(job_id).startswith("audio:"):
+        video_id = int(str(job_id).removeprefix("audio:"))
+        task = db.get_audio_task(video_id)
+        if not task:
+            raise JobCenterItemNotFoundError("Không tìm thấy audio task.")
+        audio_item = _audio_job_center_item(task)
+        if not _job_supports_action(audio_item, action):
+            raise JobCenterActionNotAllowedError(
+                "Job không hỗ trợ thao tác này ở trạng thái hiện tại."
+            )
+        if action == "cancel":
+            cancel_audio_for_video(video_id)
+            updated_task = db.get_audio_task(video_id) or task
+            return _audio_job_center_item(updated_task)
+        elif action == "retry":
+            retry_audio_for_video(video_id, RetryAudioRequest(confirm_credit_charge=True))
+            updated_task = db.get_audio_task(video_id) or task
+            return _audio_job_center_item(updated_task)
+        raise JobCenterActionNotAllowedError("Job audio chỉ hỗ trợ cancel và retry.")
+
     job = db.get_system_job(job_id)
     if not job:
         raise JobCenterItemNotFoundError("Không tìm thấy job.")
@@ -13849,6 +14138,8 @@ def _run_system_job_center_action(
             updated_job = _resume_muse_media_job(job)
         elif str(job.get("job_type") or "") == "flow_media_generation":
             updated_job = _resume_flow_media_job(job)
+        elif str(job.get("job_type") or "") == full_movie_thumbnail_worker.JOB_TYPE:
+            updated_job = full_movie_thumbnail_worker.resume(job_id)
         else:
             updated_job = db.resume_system_job(job_id)
     elif action == "fallback_static":
@@ -15530,7 +15821,7 @@ def get_audio_status(video_id: int):
 
     task = db.get_audio_task(video_id)
     if task:
-        if task["status"] in {"pending", "processing", "queued"}:
+        if task["status"] in {"pending", "processing", "queued", "merging"}:
             try:
                 # Status polling is also a recovery path. This updates local
                 # state immediately when Genmax has finished, even if a
@@ -15541,7 +15832,7 @@ def get_audio_status(video_id: int):
                     f"On-demand audio sync failed for video {video_id}: {exc}",
                     file=sys.stderr,
                 )
-            if task["status"] in {"pending", "processing", "queued"}:
+            if task["status"] in {"pending", "processing", "queued", "merging"}:
                 _start_audio_watcher(video_id)
         elif task["status"] == "completed" and task.get("audio_url"):
             # The persistent audio task is the source of truth. A long-running
@@ -15936,6 +16227,19 @@ def cancel_audio_for_video(video_id: int):
                     omnivoice_client.cancel_job(job_id)
             except Exception as exc:
                 print(f"Lỗi khi hủy job OmniVoice: {exc}", file=sys.stderr)
+        elif provider_id == "vieneu" or "vieneu" in str(task.get("task_id", "")):
+            try:
+                if segments_json:
+                    segments = json.loads(segments_json)
+                    for seg in segments:
+                        seg_tid = seg.get("task_id", "")
+                        if seg_tid:
+                            try:
+                                vieneu_tts_worker.cancel(seg_tid)
+                            except Exception:
+                                pass
+            except Exception as exc:
+                logger.warning("Lỗi khi hủy job VieNeu: %s", exc)
 
         task = db.upsert_audio_task(
             video_id=video_id,

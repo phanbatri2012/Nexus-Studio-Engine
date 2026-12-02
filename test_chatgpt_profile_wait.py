@@ -157,7 +157,11 @@ class ChatGPTBrowserServiceWorkerTests(unittest.TestCase):
         )
 
         self.assertFalse(options["headless"])
-        self.assertIn("--window-position=-32000,-32000", options["args"])
+        # Natural window bounds from hb.pick_natural_window_bounds()
+        window_pos_args = [a for a in options["args"] if a.startswith("--window-position=")]
+        self.assertTrue(window_pos_args, "Missing --window-position arg")
+        # Must NOT be the old offscreen -32000 coordinates
+        self.assertNotIn("--window-position=-32000,-32000", options["args"])
         self.assertIn("--remote-debugging-port=43123", options["args"])
         self.assertIn("--remote-debugging-address=127.0.0.1", options["args"])
 

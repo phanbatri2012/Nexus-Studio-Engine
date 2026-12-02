@@ -54,6 +54,18 @@ function generationStatusLabel(status) {
   }[status] || status
 }
 
+function slugifyPoolId(value) {
+  return String(value || '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[đĐ]/g, 'd')
+    .toLowerCase()
+    .trim()
+    .replace(/[^a-z0-9_-]+/g, '_')
+    .replace(/^_+|_+$/g, '')
+    .slice(0, 40)
+}
+
 export default function TTSSettings() {
   const [providers, setProviders] = useState([])
   const [voices, setVoices] = useState([])
@@ -78,6 +90,10 @@ export default function TTSSettings() {
   const [generationText, setGenerationText] = useState('')
   const [generationVoiceId, setGenerationVoiceId] = useState('')
   const [generations, setGenerations] = useState([])
+  const [poolModalVoice, setPoolModalVoice] = useState(null)
+  const [modalPools, setModalPools] = useState([])
+  const [newPoolInput, setNewPoolInput] = useState('')
+  const [poolModalError, setPoolModalError] = useState('')
   const credentialRef = useRef(null)
   const previewRef = useRef(null)
 
@@ -103,6 +119,15 @@ export default function TTSSettings() {
   const activeVieneuVoices = useMemo(() => voices.filter(voice =>
     voice.provider_id === 'vieneu_v3_turbo' && voice.status === 'active'
   ), [voices])
+  const existingVoicePools = useMemo(() => {
+    const poolSet = new Set()
+    voices.forEach(voice => {
+      (voice.casting_profile?.voice_pools || []).forEach(pool => {
+        if (pool) poolSet.add(pool)
+      })
+    })
+    return Array.from(poolSet).sort()
+  }, [voices])
 
   useEffect(() => {
     if (!previewVoices.some(voice => voice.id === previewVoiceId)) {
@@ -211,6 +236,46 @@ export default function TTSSettings() {
   const editCastingTags = (voice, key, label) => {
     const raw = prompt(`${label} (phân tách bằng dấu phẩy):`, (voice.casting_profile?.[key] || []).join(', '))
     if (raw !== null) patchCasting(voice, { [key]: raw.split(',').map(value => value.trim().toLowerCase()).filter(Boolean) })
+  }
+  const openPoolModal = voice => {
+    setPoolModalVoice(voice)
+    setModalPools([...(voice.casting_profile?.voice_pools || [])])
+    setNewPoolInput('')
+    setPoolModalError('')
+  }
+  const closePoolModal = () => {
+    setPoolModalVoice(null)
+    setModalPools([])
+    setNewPoolInput('')
+    setPoolModalError('')
+  }
+  const handleSelectExistingPool = pool => {
+    if (!pool) return
+    if (!modalPools.includes(pool)) {
+      setModalPools(prev => [...prev, pool])
+    }
+  }
+  const handleAddNewPool = () => {
+    const slug = slugifyPoolId(newPoolInput)
+    if (!slug) {
+      setPoolModalError('Mã nhóm không hợp lệ (cần ít nhất 1 chữ cái hoặc số).')
+      return
+    }
+    if (modalPools.includes(slug)) {
+      setPoolModalError(`Nhóm "${slug}" đã có trong danh sách chọn.`)
+      return
+    }
+    setModalPools(prev => [...prev, slug])
+    setNewPoolInput('')
+    setPoolModalError('')
+  }
+  const handleRemovePool = poolToRemove => {
+    setModalPools(prev => prev.filter(p => p !== poolToRemove))
+  }
+  const handleSavePools = () => {
+    if (!poolModalVoice) return
+    patchCasting(poolModalVoice, { voice_pools: modalPools })
+    closePoolModal()
   }
   const testVoice = voice => {
     if (['omnivoice', 'vieneu_v3_turbo'].includes(voice.provider_id)) {
@@ -345,9 +410,92 @@ export default function TTSSettings() {
         <div className="tts-casting-profile"><span className="tts-casting-label">Được dùng cho</span>{[['single_narrator', 'Đơn giọng'], ['multi_host', 'MC'], ['multi_guest', 'Khách']].map(([mode, label]) => <label className="tts-toggle" key={mode}><input type="checkbox" checked={(voice.casting_profile?.usage_modes || []).includes(mode)} onChange={event => toggleUsageMode(voice, mode, event.target.checked)} /> {label}</label>)}
           <label>Giới tính<select value={voice.casting_profile?.gender || 'any'} onChange={event => patchCasting(voice, { gender: event.target.value })}><option value="any">Linh hoạt</option><option value="male">Nam</option><option value="female">Nữ</option></select></label>
           <label>Nhóm tuổi<select value={voice.casting_profile?.age_group || 'any'} onChange={event => patchCasting(voice, { age_group: event.target.value })}><option value="any">Linh hoạt</option><option value="young">Trẻ</option><option value="adult">Trưởng thành</option><option value="senior">Lớn tuổi</option></select></label>
-          <button className="tts-button" onClick={() => editCastingTags(voice, 'languages', 'Ngôn ngữ')}>🌐 {(voice.casting_profile?.languages || ['vi']).join(', ')}</button><button className="tts-button" onClick={() => editCastingTags(voice, 'roles', 'Vai trò')}>🎭 {(voice.casting_profile?.roles || ['guest']).join(', ')}</button><button className="tts-button" onClick={() => editCastingTags(voice, 'styles', 'Phong cách')}>✨ {(voice.casting_profile?.styles || []).join(', ') || 'Phong cách'}</button><button className="tts-button" onClick={() => editCastingTags(voice, 'voice_pools', 'Nhóm giọng (mã không dấu)')}>🗂 {(voice.casting_profile?.voice_pools || []).join(', ') || 'Chưa có nhóm'}</button></div></div>
+          <button className="tts-button" onClick={() => editCastingTags(voice, 'languages', 'Ngôn ngữ')}>🌐 {(voice.casting_profile?.languages || ['vi']).join(', ')}</button><button className="tts-button" onClick={() => editCastingTags(voice, 'roles', 'Vai trò')}>🎭 {(voice.casting_profile?.roles || ['guest']).join(', ')}</button><button className="tts-button" onClick={() => editCastingTags(voice, 'styles', 'Phong cách')}>✨ {(voice.casting_profile?.styles || []).join(', ') || 'Phong cách'}</button><button className="tts-button" onClick={() => openPoolModal(voice)}>🗂 {(voice.casting_profile?.voice_pools || []).join(', ') || 'Chưa có nhóm'}</button></div></div>
         <div className="tts-actions">{(voice.status === 'active' || (voice.status === 'draft' && voice.provider_id === 'vieneu_v3_turbo')) && <button className="tts-button" onClick={() => testVoice(voice)}>Nghe thử</button>}{voice.provider_id === 'omnivoice' && <button className="tts-button" onClick={() => { const current = voice.config?.target_words_per_minute || 145; const raw = prompt('Tốc độ đọc mục tiêu (105–240 từ/phút):', String(current)); if (raw === null) return; const target = Number(raw); if (!Number.isFinite(target) || target < 105 || target > 240) { setError('Tốc độ OmniVoice phải từ 105 đến 240 từ/phút.'); return } patchVoice(voice, { config: { ...(voice.config || {}), target_words_per_minute: target } }, 'Đã lưu tốc độ OmniVoice; job mới sẽ dùng cấu hình này.') }}>Tốc độ</button>}<button className="tts-button" onClick={() => { const name = prompt('Tên hiển thị mới:', voice.name); if (name?.trim()) patchVoice(voice, { name: name.trim() }, 'Đã đổi tên giọng.') }}>Đổi tên</button>{voice.status === 'archived' ? <button className="tts-button primary" onClick={() => patchVoice(voice, { status: voice.provider_id === 'vieneu_v3_turbo' && !voice.active_revision ? 'draft' : 'active' }, 'Đã khôi phục giọng.')}>Khôi phục</button> : <button className="tts-button danger" onClick={() => { if (confirm('Lưu trữ giọng này?')) patchVoice(voice, { status: 'archived' }, 'Đã lưu trữ giọng.') }}>Lưu trữ</button>}</div>
       </div>)}</div></section>
+
+    {poolModalVoice && (
+      <div className="tts-modal-overlay" onClick={closePoolModal}>
+        <div className="tts-modal" onClick={e => e.stopPropagation()} role="dialog" aria-modal="true" aria-labelledby="tts-pool-modal-title">
+          <div className="tts-modal-header">
+            <h3 id="tts-pool-modal-title">Quản lý nhóm giọng · {poolModalVoice.name}</h3>
+            <button type="button" className="tts-modal-close" onClick={closePoolModal} aria-label="Đóng">✕</button>
+          </div>
+          <div className="tts-modal-body">
+            <div className="tts-modal-field">
+              <label>Nhóm hiện tại của giọng này:</label>
+              <div className="tts-pool-chips">
+                {modalPools.length === 0 ? (
+                  <span className="tts-pool-empty">Chưa gán nhóm nào</span>
+                ) : (
+                  modalPools.map(pool => (
+                    <span key={pool} className="tts-pool-chip">
+                      🗂 {pool}
+                      <button type="button" onClick={() => handleRemovePool(pool)} title={`Gỡ nhóm ${pool}`}>×</button>
+                    </span>
+                  ))
+                )}
+              </div>
+            </div>
+
+            <div className="tts-modal-field">
+              <label htmlFor="tts-pool-select">Chọn từ nhóm đã có trong hệ thống:</label>
+              <select
+                id="tts-pool-select"
+                value=""
+                onChange={e => handleSelectExistingPool(e.target.value)}
+              >
+                <option value="">-- Chọn nhóm có sẵn ({existingVoicePools.length} nhóm) --</option>
+                {existingVoicePools.map(pool => (
+                  <option key={pool} value={pool} disabled={modalPools.includes(pool)}>
+                    {pool} {modalPools.includes(pool) ? '(Đã gán)' : ''}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div className="tts-modal-field">
+              <label htmlFor="tts-pool-new-input">Hoặc nhập để tạo nhóm mới:</label>
+              <div className="tts-pool-input-group">
+                <input
+                  id="tts-pool-new-input"
+                  type="text"
+                  value={newPoolInput}
+                  onChange={e => {
+                    setNewPoolInput(e.target.value)
+                    if (poolModalError) setPoolModalError('')
+                  }}
+                  onKeyDown={e => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault()
+                      handleAddNewPool()
+                    }
+                  }}
+                  placeholder="vd: sam_khach, review_phim..."
+                />
+                <button type="button" className="tts-button primary" onClick={handleAddNewPool}>
+                  ＋ Thêm nhóm
+                </button>
+              </div>
+              {newPoolInput.trim() && (
+                <small className="tts-pool-preview">
+                  Mã chuẩn hóa: <code>{slugifyPoolId(newPoolInput) || '(không hợp lệ)'}</code>
+                </small>
+              )}
+              {poolModalError && <small className="tts-error-inline">{poolModalError}</small>}
+            </div>
+          </div>
+          <div className="tts-modal-footer">
+            <button type="button" className="tts-button" onClick={closePoolModal}>
+              Hủy
+            </button>
+            <button type="button" className="tts-button primary" onClick={handleSavePools}>
+              Lưu thay đổi
+            </button>
+          </div>
+        </div>
+      </div>
+    )}
 
     {busy && <div className="tts-status">Đang xử lý…</div>}{notice && <div className="tts-status success">{notice}</div>}{error && <div className="tts-status error">{error}</div>}
   </div>

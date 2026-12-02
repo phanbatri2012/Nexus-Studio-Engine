@@ -5848,6 +5848,7 @@ def get_system_jobs_summary_counts(
         sys_params.append(normalized_type)
         include_system = True
     elif not normalized_type:
+        sys_filters.append("system_jobs.job_type != 'vieneu_tts_generation'")
         include_system = True
         include_audio = True
         include_audio_review = True
@@ -6132,6 +6133,29 @@ def delete_system_job(job_id: str) -> dict | None:
     finally:
         conn.close()
     return _decode_system_job(row)
+
+
+def purge_stale_competitor_scans(retention_hours: float = 24.0) -> int:
+    """Purge finished competitor_scan jobs older than retention threshold to keep system_jobs lean."""
+    conn = sqlite3.connect(str(DB_PATH), timeout=30.0)
+    try:
+        cutoff = (
+            datetime.datetime.now(datetime.timezone.utc)
+            - datetime.timedelta(hours=max(1.0, float(retention_hours)))
+        ).isoformat()
+        cursor = conn.execute(
+            """
+            DELETE FROM system_jobs
+            WHERE job_type = 'competitor_scan'
+              AND status IN ('completed', 'done', 'canceled')
+              AND created_at < ?
+            """,
+            (cutoff,),
+        )
+        conn.commit()
+        return cursor.rowcount
+    finally:
+        conn.close()
 
 
 SCHEDULED_RETRY_JOB_TYPES = frozenset(
@@ -9390,7 +9414,10 @@ def get_fb_items_for_meta_reconciliation(
                         'verifying', 'processing', 'retryable', 'meta_scheduled',
                         'schedule_mismatch', 'stalled', 'meta_failed', 'error'
                     )
-                    OR checkpoint_phase = 'CP8_SUBMITTED'
+                    OR (
+                        checkpoint_phase = 'CP8_SUBMITTED'
+                        AND status NOT IN ('published', 'skipped')
+                    )
                     OR (
                         status = 'published'
                         AND (
@@ -9403,7 +9430,10 @@ def get_fb_items_for_meta_reconciliation(
                         AND scheduled_publish_time > 0
                         AND scheduled_publish_time <= ?
                     )
-                    OR (COALESCE(fb_post_id, '') != '' OR COALESCE(upload_video_id, '') != '')
+                    OR (
+                        status NOT IN ('published', 'skipped')
+                        AND (COALESCE(fb_post_id, '') != '' OR COALESCE(upload_video_id, '') != '')
+                    )
                   )
         """
         future_horizon_ts = now_ts + (30 * 86400)
@@ -9417,7 +9447,14 @@ def get_fb_items_for_meta_reconciliation(
             f"""
             SELECT * FROM fb_crossposter_queue
             {where_sql}
-            ORDER BY COALESCE(NULLIF(meta_verified_at, ''), created_at) ASC, id ASC
+            ORDER BY
+                CASE
+                    WHEN status IN ('verifying', 'processing', 'meta_scheduled', 'retryable') THEN 0
+                    WHEN status IN ('scheduled', 'schedule_mismatch') THEN 1
+                    ELSE 2
+                END ASC,
+                COALESCE(NULLIF(meta_verified_at, ''), updated_at, created_at) ASC,
+                id ASC
             LIMIT ?
             """,
             params,

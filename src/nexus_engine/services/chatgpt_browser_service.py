@@ -27,6 +27,7 @@ from nexus_engine.paths import DATA_DIR, PROJECT_ROOT, gpt_profile_dir
 from nexus_engine.services import account_store
 from nexus_engine.services.on_demand_browser import OnDemandBrowserLifecycle
 from nexus_engine.services.secret_store import write_private_text
+from nexus_engine.services import human_behavior as hb
 
 
 DEFAULT_GPT_PROFILE = "PROFILE_GPT_1"
@@ -41,12 +42,14 @@ SERVICE_HEALTH_CHECK_SECONDS = 5.0
 SERVICE_IDLE_TIMEOUT_SECONDS = 300.0
 SERVICE_IDLE_POLL_SECONDS = 5.0
 SERVICE_RESTART_BACKOFF_SECONDS = (1.0, 2.0, 5.0, 10.0, 30.0)
+SERVICE_MAX_RESTARTS = len(SERVICE_RESTART_BACKOFF_SECONDS)
 SERVICE_HOME_URL = "https://chatgpt.com/"
 SERVICE_NAVIGATION_TIMEOUT_MS = 60_000
 CDP_HOST = "127.0.0.1"
+_NATURAL_BOUNDS = hb.pick_natural_window_bounds()
 WINDOWS_BACKGROUND_BROWSER_ARGS = (
-    "--window-position=-32000,-32000",
-    "--window-size=1280,800",
+    f"--window-position={_NATURAL_BOUNDS['left']},{_NATURAL_BOUNDS['top']}",
+    f"--window-size={_NATURAL_BOUNDS['width']},{_NATURAL_BOUNDS['height']}",
     "--start-minimized",
     "--disable-background-timer-throttling",
     "--disable-backgrounding-occluded-windows",
@@ -388,6 +391,41 @@ def stop_browser_service(
     return result
 
 
+def restart_browser_service(
+    timeout: float = SERVICE_START_TIMEOUT_SECONDS,
+    *,
+    preserve_visibility: bool = True,
+) -> dict:
+    """Restart the project-owned browser after all worker leases are released."""
+    previous = _read_browser_service_status()
+    was_visible = bool(previous.get("window_visible"))
+    stopped = stop_browser_service(timeout=SERVICE_STOP_TIMEOUT_SECONDS)
+    if stopped.get("process_alive"):
+        return {
+            **stopped,
+            "connected": False,
+            "running": False,
+            "message": (
+                stopped.get("message")
+                or "Không thể dừng trình duyệt ChatGPT để tự phục hồi."
+            ),
+        }
+
+    started = start_browser_service(timeout=timeout)
+    if not started.get("connected") or not preserve_visibility:
+        return started
+    try:
+        return set_browser_service_window_visibility(was_visible)
+    except Exception as exc:
+        return {
+            **started,
+            "message": (
+                "Trình duyệt ChatGPT đã khởi động lại nhưng không khôi phục "
+                f"được trạng thái cửa sổ: {exc}"
+            ),
+        }
+
+
 def _visible_window_bounds() -> dict[str, int]:
     """Choose a useful on-screen size without assuming a fixed monitor size."""
     screen_width = 1440
@@ -552,7 +590,7 @@ def _initialize_service_page(context) -> None:
     try:
         page.goto(
             SERVICE_HOME_URL,
-            wait_until="domcontentloaded",
+            wait_until="commit",
             timeout=SERVICE_NAVIGATION_TIMEOUT_MS,
         )
     except Exception as exc:
@@ -719,23 +757,28 @@ def _wait_before_service_restart(delay_seconds: float, attempt: int) -> bool:
 
 
 def run_browser_service_with_recovery() -> int:
-    attempt = 0
-    while True:
+    for attempt in range(SERVICE_MAX_RESTARTS + 1):
         exit_code = run_browser_service()
         if exit_code == 0:
             return 0
-        delay = SERVICE_RESTART_BACKOFF_SECONDS[
-            min(attempt, len(SERVICE_RESTART_BACKOFF_SECONDS) - 1)
-        ]
-        attempt += 1
+        if attempt >= SERVICE_MAX_RESTARTS:
+            message = (
+                "ChatGPT Browser Service đã hết "
+                f"{SERVICE_MAX_RESTARTS} lần tự khởi động lại."
+            )
+            _write_last_error(message)
+            print(message, file=sys.stderr, flush=True)
+            return exit_code
+        delay = SERVICE_RESTART_BACKOFF_SECONDS[attempt]
         print(
             f"ChatGPT Browser Service restarting in {delay:g}s "
-            f"(attempt {attempt}).",
+            f"(attempt {attempt + 1}/{SERVICE_MAX_RESTARTS}).",
             file=sys.stderr,
             flush=True,
         )
-        if not _wait_before_service_restart(delay, attempt):
+        if not _wait_before_service_restart(delay, attempt + 1):
             return 0
+    return 1
 
 
 _on_demand_lifecycle = OnDemandBrowserLifecycle(

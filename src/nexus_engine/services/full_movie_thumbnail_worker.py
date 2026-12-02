@@ -79,6 +79,32 @@ def pause(job_id: str) -> dict | None:
     return db.pause_system_job(job_id)
 
 
+def resume(job_id: str) -> dict | None:
+    job = db.get_system_job(job_id)
+    if not job:
+        return None
+    if str(job.get("job_type") or "") != JOB_TYPE:
+        raise ValueError("Job không phải tác vụ tạo thumbnail phim.")
+    if job.get("status") != "paused":
+        raise ValueError("Chỉ có thể tiếp tục job thumbnail đang tạm dừng.")
+    result = dict(job.get("result") or {})
+    result.pop("attention_required", None)
+    result.pop("details", None)
+    result.pop("browser_recovery", None)
+    return db.update_system_job(
+        job_id,
+        status="queued",
+        progress="Đang chờ tiếp tục tạo thumbnail từ checkpoint",
+        result_json=result,
+        error="",
+        recovery_count=0,
+        next_retry_at="",
+        cancel_requested=0,
+        started_at="",
+        finished_at="",
+    )
+
+
 def cancel_running(job_id: str) -> dict | None:
     return db.request_cancel_system_job(job_id)
 

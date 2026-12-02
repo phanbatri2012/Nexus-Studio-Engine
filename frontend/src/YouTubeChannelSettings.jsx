@@ -762,6 +762,12 @@ export default function YouTubeChannelSettings({
             <button className="btn-danger" disabled={busy} onClick={() => disconnect(channel)}>Ngắt kết nối</button>
           </div>
 
+          {channel.status === 'reconnect_required' && (
+            <div role="alert" style={{ marginTop: 12, padding: 12, borderRadius: 8, border: '1px solid #b45309', background: 'rgba(120, 53, 15, 0.35)', color: '#fdba74' }}>
+              ⚠️ Quyền YouTube của kênh đã hết hiệu lực. Các tác vụ đồng bộ, soạn và đăng bình luận đang tạm khóa. Hãy dùng nút <strong>Kết nối lại đúng kênh này</strong> bên dưới.
+            </div>
+          )}
+
           {/* GPM Profile Mapping Box for this Channel */}
           <div style={{ marginTop: 16, padding: 16, background: '#0f172a', borderRadius: 8, border: '1px solid #2563eb' }}>
             <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>

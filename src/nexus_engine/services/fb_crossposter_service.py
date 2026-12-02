@@ -16,6 +16,7 @@ import io
 import json
 import logging
 import os
+import random
 import re
 import shutil
 import subprocess
@@ -849,7 +850,10 @@ def sync_channel_public_videos(
             },
             "extractor_args": {
                 "youtubetab": {"lang": ["vi"]},
-                "youtube": {"lang": ["vi"]},
+                "youtube": {
+                    "player_client": ["android_creator", "tv_embedded"],
+                    "lang": ["vi"],
+                },
             },
         }
         if proxy_url:
@@ -2074,6 +2078,40 @@ def _format_fanpage_schedule(epoch: int, timezone_name: str) -> str:
     )
 
 
+def _fb_queue_fields_changed(item: dict[str, Any], fields: dict[str, Any]) -> bool:
+    """Return True only when persisted queue fields meaningfully differ from current DB state."""
+    for key, new_val in fields.items():
+        old_val = item.get(key)
+        if key == "meta_verified_at":
+            if bool(str(old_val or "").strip()) != bool(str(new_val or "").strip()):
+                return True
+            continue
+        if old_val == new_val:
+            continue
+        if isinstance(new_val, bool) or isinstance(old_val, bool):
+            if bool(old_val) != bool(new_val):
+                return True
+            continue
+        if new_val is None or old_val is None:
+            return True
+        if str(old_val) != str(new_val):
+            return True
+    return False
+
+
+def _update_fb_queue_item_if_changed(
+    item: dict[str, Any],
+    item_id: int,
+    fields: dict[str, Any],
+    *,
+    dry_run: bool = False,
+) -> bool:
+    """Avoid no-op SQLite writes that needlessly refresh updated_at during reconcile loops."""
+    if dry_run or not _fb_queue_fields_changed(item, fields):
+        return False
+    return db.update_fb_crossposter_queue_item(item_id, fields)
+
+
 def reconcile_fb_queue_item(item_id: int, *, dry_run: bool = False) -> dict[str, Any]:
     """Refresh one queue item from Meta and persist the verified remote state."""
     item = db.get_fb_crossposter_queue_item(item_id)
@@ -2119,8 +2157,7 @@ def reconcile_fb_queue_item(item_id: int, *, dry_run: bool = False) -> dict[str,
                     "error_message": "",
                     "meta_error_message": "",
                 }
-                if not dry_run:
-                    db.update_fb_crossposter_queue_item(item_id, fields)
+                _update_fb_queue_item_if_changed(item, item_id, fields, dry_run=dry_run)
                 return {
                     "item_id": item_id,
                     "fb_post_id": meta_post_id,
@@ -2157,8 +2194,7 @@ def reconcile_fb_queue_item(item_id: int, *, dry_run: bool = False) -> dict[str,
                     "error_message": "" if schedule_matches else "Meta chưa xác nhận đúng lịch yêu cầu",
                     "meta_error_message": "" if schedule_matches else "Meta chưa xác nhận đúng lịch yêu cầu",
                 }
-                if not dry_run:
-                    db.update_fb_crossposter_queue_item(item_id, fields)
+                _update_fb_queue_item_if_changed(item, item_id, fields, dry_run=dry_run)
                 return {
                     "item_id": item_id,
                     "fb_post_id": meta_post_id,
@@ -2188,8 +2224,7 @@ def reconcile_fb_queue_item(item_id: int, *, dry_run: bool = False) -> dict[str,
                 "error_message": "Chưa tìm thấy thẻ lịch thực tế trên Meta Calendar",
                 "meta_error_message": "Chưa tìm thấy thẻ lịch thực tế trên Meta Calendar",
             }
-            if not dry_run:
-                db.update_fb_crossposter_queue_item(item_id, fields)
+            _update_fb_queue_item_if_changed(item, item_id, fields, dry_run=dry_run)
             return {
                 "item_id": item_id,
                 "fb_post_id": "",
@@ -2211,8 +2246,7 @@ def reconcile_fb_queue_item(item_id: int, *, dry_run: bool = False) -> dict[str,
                 "meta_state": "stalled",
                 "meta_error_message": "Đã quá giờ hẹn phát sóng nhưng chưa thấy xuất hiện trên feed Facebook",
             }
-            if not dry_run:
-                db.update_fb_crossposter_queue_item(item_id, fields)
+            _update_fb_queue_item_if_changed(item, item_id, fields, dry_run=dry_run)
             return {
                 "item_id": item_id,
                 "fb_post_id": "",
@@ -2371,8 +2405,7 @@ def reconcile_fb_queue_item(item_id: int, *, dry_run: bool = False) -> dict[str,
                     "Bản thay thế đã hợp lệ nhưng chưa xóa được Meta Video ID cũ; "
                     "hệ thống sẽ thử lại"
                 )
-    if not dry_run:
-        db.update_fb_crossposter_queue_item(item_id, fields)
+    _update_fb_queue_item_if_changed(item, item_id, fields, dry_run=dry_run)
     return {
         "item_id": item_id,
         "fb_post_id": video_id,
@@ -2493,6 +2526,7 @@ def reconcile_fb_queue(
 
     page_meta_cache: dict[str, list[dict[str, Any]]] = {}
     page_timezone_cache: dict[str, str] = {}
+    page_has_token_cache: dict[str, bool] = {}
 
     for item in items:
         item_id = int(item["id"])
@@ -2506,6 +2540,7 @@ def reconcile_fb_queue(
             s = db.get_fb_crossposter_runtime_settings(pid)
             tok = sanitize_fb_token(s.get("target_access_token"))
             gpm_id = str(s.get("target_gpm_profile_id") or "")
+            page_has_token_cache[pid] = bool(tok)
             page_meta_cache[pid] = _fetch_meta_page_posts_index(pid, tok, gpm_id) if tok else []
             page_timezone_cache[pid] = str(
                 s.get("publication_timezone") or "Asia/Ho_Chi_Minh"
@@ -2546,8 +2581,7 @@ def reconcile_fb_queue(
                     "error_message": "",
                     "meta_error_message": "",
                 }
-                if not dry_run:
-                    db.update_fb_crossposter_queue_item(item_id, update_fields)
+                _update_fb_queue_item_if_changed(item, item_id, update_fields, dry_run=dry_run)
                 counts["published"] += 1
                 counts["checked"] += 1
                 items_report.append({
@@ -2587,8 +2621,7 @@ def reconcile_fb_queue(
                     "error_message": "" if schedule_matches else "Meta chưa xác nhận đúng lịch yêu cầu",
                     "meta_error_message": "" if schedule_matches else "Meta chưa xác nhận đúng lịch yêu cầu",
                 }
-                if not dry_run:
-                    db.update_fb_crossposter_queue_item(item_id, update_fields)
+                _update_fb_queue_item_if_changed(item, item_id, update_fields, dry_run=dry_run)
                 counts[verified_status] = counts.get(verified_status, 0) + 1
                 counts["checked"] += 1
                 items_report.append({
@@ -2598,6 +2631,25 @@ def reconcile_fb_queue(
                     "message": f"Đã đọc lịch thực tế trên Meta: {meta_post_id}" + (f" (lịch {sched_str})" if sched_str else ""),
                 })
                 continue
+
+        # If video_id exists and a Page Access Token is available, query Meta directly
+        # before falling back to browser-submitted heuristics.
+        if video_id and page_has_token_cache.get(pid):
+            try:
+                result = reconcile_fb_queue_item(item_id, dry_run=dry_run)
+                status = str(result.get("status") or "error")
+                counts[status] = counts.get(status, 0) + 1
+                items_report.append({
+                    "item_id": item_id,
+                    "fb_post_id": result.get("fb_post_id"),
+                    "status": status,
+                    "message": result.get("message", ""),
+                })
+            except Exception as exc:
+                counts["error"] += 1
+                errors.append({"item_id": item_id, "error": security_logging.redact_sensitive(exc)})
+            counts["checked"] += 1
+            continue
 
         # If not matched on Meta index, check browser-submitted lifecycle
         is_browser_submitted = bool(
@@ -2618,8 +2670,7 @@ def reconcile_fb_queue(
                 "error_message": "Chưa tìm thấy thẻ lịch thực tế trên Meta Calendar",
                 "meta_error_message": "Chưa tìm thấy thẻ lịch thực tế trên Meta Calendar",
             }
-            if not dry_run:
-                db.update_fb_crossposter_queue_item(item_id, update_fields)
+            _update_fb_queue_item_if_changed(item, item_id, update_fields, dry_run=dry_run)
             counts["verifying"] += 1
             counts["checked"] += 1
             items_report.append({
@@ -2647,8 +2698,7 @@ def reconcile_fb_queue(
                 "meta_state": "stalled",
                 "meta_error_message": "Đã quá giờ hẹn phát sóng nhưng chưa thấy xuất hiện trên feed Facebook",
             }
-            if not dry_run:
-                db.update_fb_crossposter_queue_item(item_id, update_fields)
+            _update_fb_queue_item_if_changed(item, item_id, update_fields, dry_run=dry_run)
             counts["stalled"] += 1
             counts["checked"] += 1
             items_report.append({
@@ -2659,7 +2709,7 @@ def reconcile_fb_queue(
             })
             continue
 
-        # If video_id exists and was not found in meta_index, use individual reconcile
+        # Fallback for remaining items with video_id when no token was cached
         if video_id:
             try:
                 result = reconcile_fb_queue_item(item_id, dry_run=dry_run)
@@ -3043,7 +3093,12 @@ def _fetch_source_metadata(
         "http_headers": {
             "Accept-Language": "vi-VN,vi;q=0.9,en-US;q=0.8,en;q=0.7",
         },
-        "extractor_args": {"youtube": {"lang": ["vi"]}},
+        "extractor_args": {
+            "youtube": {
+                "player_client": ["android_creator", "tv_embedded"],
+                "lang": ["vi"],
+            },
+        },
     }
     proxy_url = _get_proxy_for_gpm_profile(source_gpm_profile_id)
     if proxy_url:
@@ -3600,80 +3655,117 @@ def process_queue_item_jit(
         proxy_url = _get_proxy_for_gpm_profile(source_gpm_profile_id)
         logger.info("JIT Downloading video %s (#%d) (Proxy: %s)", youtube_id, item_id, proxy_url or "Direct")
 
-        ydl_opts: dict[str, Any] = {
-            "format": "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best",
-            "ffmpeg_location": ensure_ffmpeg_directory(),
-            "outtmpl": str(TEMP_DOWNLOAD_DIR / f"{youtube_id}_{item_id}.%(ext)s"),
-            "merge_output_format": "mp4",
-            "quiet": True,
-            "no_warnings": True,
-            "http_headers": {
-                "Accept-Language": "vi-VN,vi;q=0.9,en-US;q=0.8,en;q=0.7",
-            },
-            "extractor_args": {
-                "youtube": {"lang": ["vi"]},
-            },
-        }
-        if proxy_url:
-            ydl_opts["proxy"] = proxy_url
+        try:
+            ydl_opts: dict[str, Any] = {
+                "format": "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best",
+                "ffmpeg_location": ensure_ffmpeg_directory(),
+                "outtmpl": str(TEMP_DOWNLOAD_DIR / f"{youtube_id}_{item_id}.%(ext)s"),
+                "merge_output_format": "mp4",
+                "quiet": True,
+                "no_warnings": True,
+                "http_headers": {
+                    "Accept-Language": "vi-VN,vi;q=0.9,en-US;q=0.8,en;q=0.7",
+                },
+                "extractor_args": {
+                    "youtube": {
+                        "player_client": ["android_creator", "tv_embedded"],
+                        "lang": ["vi"],
+                    },
+                },
+            }
+            for candidate_cookie in [
+                DATA_DIR / "youtube_cookies.txt",
+                DATA_DIR / "cookies.txt",
+            ]:
+                if candidate_cookie.is_file():
+                    ydl_opts["cookiefile"] = str(candidate_cookie)
+                    break
+            if proxy_url:
+                ydl_opts["proxy"] = proxy_url
 
-        with YoutubeDL(ydl_opts) as ydl:
-            source_info = ydl.extract_info(youtube_url, download=True) or {}
+            with YoutubeDL(ydl_opts) as ydl:
+                source_info = ydl.extract_info(youtube_url, download=True) or {}
 
-        if not video_file.is_file():
-            # Check if downloaded with another extension
-            candidates = list(TEMP_DOWNLOAD_DIR.glob(f"{youtube_id}_{item_id}.*"))
-            video_candidates = [c for c in candidates if c.suffix in {".mp4", ".mkv", ".webm"}]
-            if video_candidates:
-                video_file = video_candidates[0]
-            else:
-                raise FileNotFoundError(f"Không tìm thấy file video sau khi tải: {youtube_id}")
+            if not video_file.is_file():
+                candidates = list(TEMP_DOWNLOAD_DIR.glob(f"{youtube_id}_{item_id}.*"))
+                video_candidates = [c for c in candidates if c.suffix in {".mp4", ".mkv", ".webm"}]
+                if video_candidates:
+                    video_file = video_candidates[0]
+                else:
+                    raise FileNotFoundError(f"Không tìm thấy file video sau khi tải: {youtube_id}")
 
-        source_title = str(source_info.get("title") or item.get("original_title") or "").strip()
-        source_description = str(
-            source_info.get("description") or item.get("original_description") or ""
-        )
-        source_tags = source_info.get("tags") or item.get("original_tags") or []
-        if not isinstance(source_tags, list):
-            source_tags = _unique_tag_keywords(source_tags)
-        source_thumbnail_url = str(
-            source_info.get("thumbnail") or item.get("thumbnail_url") or ""
-        ).strip()
-        auto_caption = _caption_is_automatic(
-            item,
-            settings.get("post_template", ""),
-            default_tags=default_tags,
-        )
+            source_title = str(source_info.get("title") or item.get("original_title") or "").strip()
+            source_description = str(
+                source_info.get("description") or item.get("original_description") or ""
+            )
+            source_tags = source_info.get("tags") or item.get("original_tags") or []
+            if not isinstance(source_tags, list):
+                source_tags = _unique_tag_keywords(source_tags)
+            source_thumbnail_url = str(
+                source_info.get("thumbnail") or item.get("thumbnail_url") or ""
+            ).strip()
+            auto_caption = _caption_is_automatic(
+                item,
+                settings.get("post_template", ""),
+                default_tags=default_tags,
+            )
 
-        metadata_updates: dict[str, Any] = {
-            "original_title": source_title,
-            "original_description": source_description,
-            "original_tags_json": json.dumps(source_tags, ensure_ascii=False),
-            "thumbnail_url": source_thumbnail_url,
-        }
-        if auto_caption:
-            metadata_updates.update({
-                "fb_description": build_fb_caption(
-                    item.get("fb_title") or source_title,
-                    source_description,
-                    source_tags,
-                    settings.get("post_template"),
-                    default_tags=default_tags,
-                ),
-                "fb_description_source": "auto",
+            metadata_updates: dict[str, Any] = {
+                "original_title": source_title,
+                "original_description": source_description,
+                "original_tags_json": json.dumps(source_tags, ensure_ascii=False),
+                "thumbnail_url": source_thumbnail_url,
+            }
+            if auto_caption:
+                metadata_updates.update({
+                    "fb_description": build_fb_caption(
+                        item.get("fb_title") or source_title,
+                        source_description,
+                        source_tags,
+                        settings.get("post_template"),
+                        default_tags=default_tags,
+                    ),
+                    "fb_description_source": "auto",
+                })
+            db.update_fb_crossposter_queue_item(item_id, metadata_updates)
+            item.update(metadata_updates)
+            item["original_tags"] = source_tags
+
+            if not source_thumbnail_url:
+                raise RuntimeError("Video YouTube không có thumbnail để gửi lên Facebook")
+            if not download_thumbnail(
+                source_thumbnail_url,
+                thumb_file,
+                source_gpm_profile_id=source_gpm_profile_id,
+            ):
+                raise RuntimeError("Không thể tải hoặc chuẩn hóa thumbnail YouTube")
+        except Exception as dl_err:
+            safe_error = security_logging.redact_sensitive(dl_err)
+            logger.error("Tải video YouTube thất bại cho video #%d: %s", item_id, safe_error)
+            db.update_fb_crossposter_queue_item(item_id, {
+                "status": "error",
+                "can_resume": 0,
+                "error_message": safe_error,
+                "meta_error_message": safe_error,
             })
-        db.update_fb_crossposter_queue_item(item_id, metadata_updates)
-        item.update(metadata_updates)
-        item["original_tags"] = source_tags
-
-        if not source_thumbnail_url:
-            raise RuntimeError("Video YouTube không có thumbnail để gửi lên Facebook")
-        if not download_thumbnail(
-            source_thumbnail_url,
-            thumb_file,
-            source_gpm_profile_id=source_gpm_profile_id,
-        ):
-            raise RuntimeError("Không thể tải hoặc chuẩn hóa thumbnail YouTube")
+            if sys_job_id:
+                try:
+                    db.update_system_job(
+                        sys_job_id,
+                        status="failed",
+                        progress=f"Lỗi tải video YouTube: {safe_error[:100]}",
+                        error=safe_error,
+                        finished_at=db.utc_now(),
+                    )
+                except Exception:
+                    pass
+            for f in [video_file, thumb_file]:
+                if f.exists():
+                    try:
+                        f.unlink()
+                    except Exception:
+                        pass
+            raise RuntimeError(safe_error) from dl_err
 
         upload_video_file = video_file
         if need_vertical:
@@ -4220,6 +4312,9 @@ def _run_schedule_ahead_worker(
 
         completed_count = 0
         last_error = ""
+        consecutive_bot_check_errors = 0
+        consecutive_successful_downloads = 0
+
         for idx, item in enumerate(items):
             # Check cancel request (from RAM or system_jobs)
             sys_job = db.get_system_job(sys_job_id) if hasattr(db, "get_system_job") else None
@@ -4287,41 +4382,125 @@ def _run_schedule_ahead_worker(
                         f"Meta chưa xác nhận lịch đăng (trạng thái: {result.get('status') or 'unknown'})"
                     )
                 completed_count += 1
+                consecutive_bot_check_errors = 0
+                consecutive_successful_downloads += 1
             except Exception as v_err:
                 last_error = str(v_err)
                 logger.error("Schedule ahead failed for item #%d: %s", item["id"], v_err)
                 with _schedule_ahead_lock:
                     _schedule_ahead_tasks[task_id]["error"] = last_error
 
+                # Check for YouTube bot detection / hourly rate limit
+                is_yt_rate_limit = any(
+                    token in last_error.lower()
+                    for token in [
+                        "đăng nhập để xác nhận bạn không phải là robot",
+                        "sign in to confirm you’re not a bot",
+                        "sign in to confirm you're not a bot",
+                        "http error 429",
+                        "too many requests",
+                    ]
+                )
+                if is_yt_rate_limit:
+                    consecutive_bot_check_errors += 1
+                    logger.warning(
+                        "Phát hiện cảnh báo giới hạn rate limit YouTube (%d/2): %s",
+                        consecutive_bot_check_errors,
+                        last_error,
+                    )
+                    # Reset the failed item back to pending so it is not stuck in error
+                    try:
+                        db.update_fb_crossposter_queue_item(item["id"], {
+                            "status": "pending",
+                            "can_resume": 1,
+                            "error_message": f"Tạm hoãn do YouTube rate limit: {last_error}",
+                        })
+                    except Exception:
+                        pass
+
+                    if consecutive_bot_check_errors >= 2:
+                        logger.error(
+                            "CIRCUIT BREAKER KÍCH HOẠT: YouTube áp dụng giới hạn tải theo giờ. "
+                            "Dừng batch an toàn để bảo vệ hàng đợi. Đã hoàn thành %d/%d video.",
+                            completed_count,
+                            len(items),
+                        )
+                        break_msg = (
+                            f"YouTube tạm khóa lưu lượng theo giờ (Hourly Rate Limit). "
+                            f"Hệ thống tự động ngắt mạch bảo vệ hàng đợi (Đã hoàn tất {completed_count}/{len(items)} video)."
+                        )
+                        with _schedule_ahead_lock:
+                            _schedule_ahead_tasks[task_id]["status"] = "completed" if completed_count > 0 else "error"
+                            _schedule_ahead_tasks[task_id]["message"] = break_msg
+                        try:
+                            db.update_system_job(
+                                sys_job_id,
+                                status="completed" if completed_count > 0 else "failed",
+                                progress=break_msg,
+                                error=last_error if completed_count == 0 else "",
+                                finished_at=db.utc_now(),
+                            )
+                        except Exception:
+                            pass
+                        return
+
             with _schedule_ahead_lock:
                 _schedule_ahead_tasks[task_id]["completed_count"] = completed_count
                 _schedule_ahead_tasks[task_id]["progress_percent"] = round(((idx + 1) / len(items)) * 100, 1)
 
-            # Cooldown pause between consecutive videos to allow Meta ingest pipeline to settle
+            # Cooldown pause between consecutive videos to allow Meta ingest pipeline and YouTube rate limit window to settle
             if idx < len(items) - 1:
-                with _schedule_ahead_lock:
-                    _schedule_ahead_tasks[task_id]["phase"] = "cooldown"
-                logger.info(
-                    "Video %d/%d processed. Pausing 15s cooldown before next video in batch...",
-                    idx + 1,
-                    len(items),
-                )
-                try:
-                    db.update_system_job(
-                        sys_job_id,
-                        progress=f"[{idx + 1}/{len(items)}] Hoàn tất. Đang nghỉ 15s trước video tiếp theo...",
+                # Deep Rest: after every 7 consecutive successful downloads, pause 8 minutes
+                if consecutive_successful_downloads > 0 and consecutive_successful_downloads % 7 == 0:
+                    deep_rest_seconds = 480
+                    with _schedule_ahead_lock:
+                        _schedule_ahead_tasks[task_id]["phase"] = "deep_rest"
+                    logger.info(
+                        "Đã xử lý %d video liên tiếp. Kích hoạt Deep Rest 8 phút để reset rate limit YouTube...",
+                        consecutive_successful_downloads,
                     )
-                except Exception:
-                    pass
-                for _ in range(15):
-                    sys_job = db.get_system_job(sys_job_id) if hasattr(db, "get_system_job") else None
-                    if (
-                        _schedule_ahead_tasks[task_id].get("cancel_requested")
-                        or (sys_job and sys_job.get("cancel_requested") == 1)
-                        or (sys_job and sys_job.get("status") == "canceled")
-                    ):
-                        break
-                    time.sleep(1)
+                    try:
+                        db.update_system_job(
+                            sys_job_id,
+                            progress=f"[{idx + 1}/{len(items)}] Đã đăng {idx + 1} video. Đang nghỉ sâu 8 phút để reset rate limit YouTube...",
+                        )
+                    except Exception:
+                        pass
+                    for _ in range(deep_rest_seconds):
+                        sys_job = db.get_system_job(sys_job_id) if hasattr(db, "get_system_job") else None
+                        if (
+                            _schedule_ahead_tasks[task_id].get("cancel_requested")
+                            or (sys_job and sys_job.get("cancel_requested") == 1)
+                            or (sys_job and sys_job.get("status") == "canceled")
+                        ):
+                            break
+                        time.sleep(1)
+                else:
+                    cooldown_seconds = int(random.uniform(45, 65))
+                    with _schedule_ahead_lock:
+                        _schedule_ahead_tasks[task_id]["phase"] = "cooldown"
+                    logger.info(
+                        "Video %d/%d processed. Pausing %ds adaptive cooldown before next video in batch...",
+                        idx + 1,
+                        len(items),
+                        cooldown_seconds,
+                    )
+                    try:
+                        db.update_system_job(
+                            sys_job_id,
+                            progress=f"[{idx + 1}/{len(items)}] Hoàn tất. Đang nghỉ {cooldown_seconds}s trước video tiếp theo...",
+                        )
+                    except Exception:
+                        pass
+                    for _ in range(cooldown_seconds):
+                        sys_job = db.get_system_job(sys_job_id) if hasattr(db, "get_system_job") else None
+                        if (
+                            _schedule_ahead_tasks[task_id].get("cancel_requested")
+                            or (sys_job and sys_job.get("cancel_requested") == 1)
+                            or (sys_job and sys_job.get("status") == "canceled")
+                        ):
+                            break
+                        time.sleep(1)
 
         if completed_count == 0 and len(items) > 0:
             msg = f"Lỗi: Không thể tải/đăng video nào ({last_error or 'Lỗi kết nối Facebook'})"

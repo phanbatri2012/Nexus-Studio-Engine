@@ -1,6 +1,8 @@
 import asyncio
 import logging
 import re
+
+from nexus_engine.services import human_behavior as hb
 from playwright.async_api import Page
 
 from nexus_engine.services import google_flow_account
@@ -23,7 +25,7 @@ class GoogleFlowPage:
 
     async def wait_for_load(self):
         await self.page.wait_for_load_state("domcontentloaded")
-        await asyncio.sleep(2)
+        await asyncio.sleep(hb.sample_human_delay(1.5, 2.5))
 
     async def login(self, email: str, password: str, totp_secret: str) -> dict:
         await self.page.goto("https://accounts.google.com/")
@@ -38,7 +40,10 @@ class GoogleFlowPage:
                 raise RuntimeError(
                     "Hãy nhập email hoặc đăng nhập thủ công trong trình duyệt Flow."
                 )
+            await email_input.click()
+            await asyncio.sleep(hb.sample_human_delay(0.1, 0.3))
             await email_input.fill(email)
+            await asyncio.sleep(hb.sample_human_delay(0.2, 0.4))
             await self.page.keyboard.press("Enter")
             await self.wait_for_load()
 
@@ -48,7 +53,10 @@ class GoogleFlowPage:
                 raise RuntimeError(
                     "Google yêu cầu mật khẩu. Hãy lưu mật khẩu hoặc đăng nhập thủ công."
                 )
+            await password_input.click()
+            await asyncio.sleep(hb.sample_human_delay(0.1, 0.3))
             await password_input.fill(password)
+            await asyncio.sleep(hb.sample_human_delay(0.2, 0.4))
             await self.page.keyboard.press("Enter")
             await self.wait_for_load()
 
@@ -60,7 +68,10 @@ class GoogleFlowPage:
                 )
             import pyotp
             totp = pyotp.TOTP(totp_secret).now()
+            await totp_input.click()
+            await asyncio.sleep(hb.sample_human_delay(0.1, 0.3))
             await totp_input.fill(totp)
+            await asyncio.sleep(hb.sample_human_delay(0.2, 0.4))
             await self.page.keyboard.press("Enter")
             await self.wait_for_load()
 

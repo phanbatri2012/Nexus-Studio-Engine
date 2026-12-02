@@ -1,3 +1,4 @@
+import contextlib
 import io
 import os
 import tempfile
@@ -36,6 +37,56 @@ _SAMPLE_RATES = (44100, 48000, 32000)
 
 class AudioContentError(RuntimeError):
     """Raised when a returned audio file is invalid or materially incomplete."""
+
+
+@contextlib.contextmanager
+def interprocess_file_lock(lock_path: Path, timeout: float = 300.0):
+    """Acquires an inter-process file lock with bounded timeout to prevent concurrent merge collisions."""
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    handle = lock_path.open("a+b")
+    start = time.time()
+    locked = False
+    max_wait = max(1.0, timeout)
+    while not locked and (time.time() - start) < max_wait:
+        try:
+            handle.seek(0)
+            if os.name == "nt":
+                import msvcrt
+
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            locked = True
+        except (OSError, BlockingIOError):
+            time.sleep(0.5)
+
+    if not locked:
+        handle.close()
+        raise TimeoutError(f"Không thể lấy file lock ghép audio tại {lock_path} sau {timeout}s.")
+
+    try:
+        yield
+    finally:
+        try:
+            handle.seek(0)
+            if os.name == "nt":
+                import msvcrt
+
+                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+        except Exception:
+            pass
+        finally:
+            handle.close()
+            try:
+                lock_path.unlink(missing_ok=True)
+            except Exception:
+                pass
 
 
 def _decode_synchsafe(value: bytes) -> int:
@@ -276,8 +327,20 @@ def _load_and_decode_segment(
     if url.startswith("omnivoice://") or task_id.startswith("omnivoice:"):
         from nexus_engine.services import omnivoice_client
         raw_job_id = url.removeprefix("omnivoice://") if url.startswith("omnivoice://") else task_id.removeprefix("omnivoice:")
+        local_wav = omnivoice_client.OMNIVOICE_ROOT / "data" / "jobs" / raw_job_id / "final.wav"
+        if local_wav.is_file():
+            return decode_audio_stream(local_wav, target_sr=target_sr)
         raw_bytes = omnivoice_client._request(f"/v1/jobs/{raw_job_id}/audio", timeout=30 * 60)
         return decode_audio_stream(raw_bytes, target_sr=target_sr)
+
+    # Handle VieNeu local jobs
+    if url.startswith("vieneu://") or task_id.startswith("vieneu:"):
+        from nexus_engine.services import vieneu_tts_worker
+        clean_task_id = url.removeprefix("vieneu://") if url.startswith("vieneu://") else task_id
+        if not clean_task_id.startswith(vieneu_tts_worker.TASK_PREFIX):
+            clean_task_id = f"{vieneu_tts_worker.TASK_PREFIX}{clean_task_id}"
+        file_path = vieneu_tts_worker.audio_path(clean_task_id)
+        return decode_audio_stream(file_path, target_sr=target_sr)
 
     # Handle HTTP/HTTPS remote URLs (e.g. Genmax)
     if url.startswith("http://") or url.startswith("https://"):
@@ -299,6 +362,7 @@ def merge_audio_segments_to_mp3(
     pause_between_turns: float = 0.25,
     sample_rate: int = 44100,
     bit_rate: int = 192000,
+    skip_if_exists: bool = False,
 ) -> float:
     """
     Decodes audio segments from any provider (OmniVoice local WAVs or Genmax remote MP3s),
@@ -312,90 +376,115 @@ def merge_audio_segments_to_mp3(
         raise ValueError("Each audio source must have matching expected text.")
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    temporary_path = output_path.with_name(f"{output_path.name}.{uuid.uuid4().hex}.tmp")
+    lock_path = output_path.with_name(f"{output_path.name}.lock")
 
-    fade_samples = int(0.010 * sample_rate)  # 10ms = 441 samples
-    fade_in_envelope = np.linspace(0.0, 1.0, fade_samples, dtype=np.float32)
-    fade_out_envelope = np.linspace(1.0, 0.0, fade_samples, dtype=np.float32)
+    with interprocess_file_lock(lock_path):
+        if skip_if_exists and output_path.is_file() and output_path.stat().st_size > 0:
+            try:
+                container = av.open(str(output_path))
+                if container.streams.audio:
+                    dur = float(container.duration or 0) / av.time_base
+                    container.close()
+                    if dur > 0:
+                        return dur
+            except Exception:
+                pass
 
-    pause_samples = int(pause_between_turns * sample_rate)
-    pause_pcm = np.zeros((2, pause_samples), dtype=np.float32) if pause_samples > 0 else None
+        temporary_path = output_path.with_name(f"{output_path.name}.{uuid.uuid4().hex}.tmp")
 
-    total_samples = 0
+        fade_samples = int(0.010 * sample_rate)  # 10ms = 441 samples
+        fade_in_envelope = np.linspace(0.0, 1.0, fade_samples, dtype=np.float32)
+        fade_out_envelope = np.linspace(1.0, 0.0, fade_samples, dtype=np.float32)
 
-    try:
-        out_container = av.open(str(temporary_path), mode="w", format="mp3")
-        out_stream = out_container.add_stream("mp3", rate=sample_rate)
-        out_stream.bit_rate = bit_rate
-        out_stream.layout = "stereo"
+        pause_samples = int(pause_between_turns * sample_rate)
+        pause_pcm = np.zeros((2, pause_samples), dtype=np.float32) if pause_samples > 0 else None
 
-        pts_counter = 0
-        frame_chunk_size = 1152  # Standard MP3 MPEG frame size
-        buffer_pcm = np.zeros((2, 0), dtype=np.float32)
+        total_samples = 0
+        out_container = None
 
-        for index, source in enumerate(sources):
-            pcm, duration_seconds = _load_and_decode_segment(source, target_sr=sample_rate)
+        try:
+            out_container = av.open(str(temporary_path), mode="w", format="mp3")
+            out_stream = out_container.add_stream("mp3", rate=sample_rate)
+            out_stream.bit_rate = bit_rate
+            out_stream.layout = "stereo"
 
-            if expected_texts is not None:
-                validate_spoken_duration(expected_texts[index], duration_seconds)
+            pts_counter = 0
+            frame_chunk_size = 1152  # Standard MP3 MPEG frame size
+            buffer_pcm = np.zeros((2, 0), dtype=np.float32)
 
-            if pcm.shape[1] > 0:
-                # Apply 10ms fade-in / fade-out
-                if pcm.shape[1] >= fade_samples * 2:
-                    pcm[:, :fade_samples] *= fade_in_envelope
-                    pcm[:, -fade_samples:] *= fade_out_envelope
-                elif pcm.shape[1] > 0:
-                    half = pcm.shape[1] // 2
-                    if half > 0:
-                        pcm[:, :half] *= np.linspace(0.0, 1.0, half, dtype=np.float32)
-                        pcm[:, -half:] *= np.linspace(1.0, 0.0, half, dtype=np.float32)
+            for index, source in enumerate(sources):
+                pcm, duration_seconds = _load_and_decode_segment(source, target_sr=sample_rate)
 
-                buffer_pcm = np.concatenate([buffer_pcm, pcm], axis=1)
+                if expected_texts is not None:
+                    validate_spoken_duration(expected_texts[index], duration_seconds)
 
-                # Add pause if not the last segment
-                if index < len(sources) - 1 and pause_pcm is not None:
-                    buffer_pcm = np.concatenate([buffer_pcm, pause_pcm], axis=1)
+                if pcm.shape[1] > 0:
+                    # Apply 10ms fade-in / fade-out
+                    if pcm.shape[1] >= fade_samples * 2:
+                        pcm[:, :fade_samples] *= fade_in_envelope
+                        pcm[:, -fade_samples:] *= fade_out_envelope
+                    elif pcm.shape[1] > 0:
+                        half = pcm.shape[1] // 2
+                        if half > 0:
+                            pcm[:, :half] *= np.linspace(0.0, 1.0, half, dtype=np.float32)
+                            pcm[:, -half:] *= np.linspace(1.0, 0.0, half, dtype=np.float32)
 
-            # Encode complete 1152-sample frames from buffer_pcm
-            while buffer_pcm.shape[1] >= frame_chunk_size:
-                chunk = buffer_pcm[:, :frame_chunk_size]
-                buffer_pcm = buffer_pcm[:, frame_chunk_size:]
+                    buffer_pcm = np.concatenate([buffer_pcm, pcm], axis=1)
 
-                frame = av.AudioFrame.from_ndarray(chunk, format="fltp", layout="stereo")
+                    # Add pause if not the last segment
+                    if index < len(sources) - 1 and pause_pcm is not None:
+                        buffer_pcm = np.concatenate([buffer_pcm, pause_pcm], axis=1)
+
+                # Encode complete 1152-sample frames from buffer_pcm
+                while buffer_pcm.shape[1] >= frame_chunk_size:
+                    chunk = buffer_pcm[:, :frame_chunk_size]
+                    buffer_pcm = buffer_pcm[:, frame_chunk_size:]
+
+                    frame = av.AudioFrame.from_ndarray(chunk, format="fltp", layout="stereo")
+                    frame.rate = sample_rate
+                    frame.pts = pts_counter
+                    pts_counter += frame_chunk_size
+                    total_samples += frame_chunk_size
+
+                    for packet in out_stream.encode(frame):
+                        out_container.mux(packet)
+
+            # Encode remaining samples in buffer
+            if buffer_pcm.shape[1] > 0:
+                rem_len = buffer_pcm.shape[1]
+                pad_len = frame_chunk_size - rem_len
+                padded_chunk = np.pad(buffer_pcm, ((0, 0), (0, pad_len)), mode="constant")
+                frame = av.AudioFrame.from_ndarray(padded_chunk, format="fltp", layout="stereo")
                 frame.rate = sample_rate
                 frame.pts = pts_counter
-                pts_counter += frame_chunk_size
-                total_samples += frame_chunk_size
-
+                total_samples += rem_len
                 for packet in out_stream.encode(frame):
                     out_container.mux(packet)
 
-        # Encode remaining samples in buffer
-        if buffer_pcm.shape[1] > 0:
-            rem_len = buffer_pcm.shape[1]
-            pad_len = frame_chunk_size - rem_len
-            padded_chunk = np.pad(buffer_pcm, ((0, 0), (0, pad_len)), mode="constant")
-            frame = av.AudioFrame.from_ndarray(padded_chunk, format="fltp", layout="stereo")
-            frame.rate = sample_rate
-            frame.pts = pts_counter
-            total_samples += rem_len
-            for packet in out_stream.encode(frame):
+            # Flush encoder
+            for packet in out_stream.encode(None):
                 out_container.mux(packet)
 
-        # Flush encoder
-        for packet in out_stream.encode(None):
-            out_container.mux(packet)
+            out_container.close()
+            out_container = None
 
-        out_container.close()
+            _replace_file_with_retry(temporary_path, output_path)
+        except Exception:
+            if out_container is not None:
+                try:
+                    out_container.close()
+                except Exception:
+                    pass
+                out_container = None
+            if temporary_path.exists():
+                try:
+                    temporary_path.unlink(missing_ok=True)
+                except Exception:
+                    pass
+            raise
 
-        _replace_file_with_retry(temporary_path, output_path)
-    except Exception:
-        if temporary_path.exists():
-            temporary_path.unlink(missing_ok=True)
-        raise
-
-    final_duration = total_samples / sample_rate
-    return final_duration
+        final_duration = total_samples / sample_rate
+        return final_duration
 
 
 def merge_remote_mp3_files(

@@ -232,6 +232,61 @@ def test_json_prompt_repairs_one_invalid_response(monkeypatch):
     ]
 
 
+def test_open_chatgpt_page_uses_commit_before_waiting_for_composer(monkeypatch):
+    calls = []
+
+    class Page:
+        def goto(self, url, **kwargs):
+            calls.append((url, kwargs))
+
+        def close(self):
+            calls.append(("closed", {}))
+
+    page = Page()
+
+    class Context:
+        def new_page(self):
+            return page
+
+    monkeypatch.setattr(pipeline, "check_chatgpt_page_attention", lambda _page: None)
+    monkeypatch.setattr(pipeline, "wait_for_chatgpt_composer", lambda _page: object())
+
+    opened = pipeline._open_chatgpt_page(Context())
+
+    assert opened is page
+    assert calls[0][1]["wait_until"] == "commit"
+
+
+def test_open_chatgpt_page_closes_failed_tabs_and_requests_browser_recycle(monkeypatch):
+    pages = []
+
+    class Page:
+        def __init__(self):
+            self.closed = False
+
+        def goto(self, *_args, **_kwargs):
+            raise pipeline.PlaywrightError("net::ERR_ABORTED")
+
+        def close(self):
+            self.closed = True
+
+    class Context:
+        def new_page(self):
+            page = Page()
+            pages.append(page)
+            return page
+
+    monkeypatch.setattr(pipeline.time, "sleep", lambda _seconds: None)
+
+    with pytest.raises(pipeline.FullMovieThumbnailRetryLater) as caught:
+        pipeline._open_chatgpt_page(Context())
+
+    assert caught.value.reason == "browser_navigation"
+    assert caught.value.recycle_browser is True
+    assert len(pages) == pipeline.NAVIGATION_ATTEMPTS
+    assert all(page.closed for page in pages)
+
+
 def test_retry_later_is_bounded_and_scheduled(monkeypatch):
     scheduled = []
     monkeypatch.setattr(
@@ -252,6 +307,136 @@ def test_retry_later_is_bounded_and_scheduled(monkeypatch):
 
     assert scheduled[0][1]["delay_seconds"] == 20
     assert scheduled[0][1]["resume_from_step"] == "concepts"
+
+
+def test_browser_navigation_retry_recycles_only_once(monkeypatch):
+    state = {"recovery_count": 0, "result": {}}
+    scheduled = []
+    restarts = []
+    monkeypatch.setattr(pipeline.security_logging, "safe_user_error", lambda *_args: "safe")
+    monkeypatch.setattr(pipeline.db, "get_system_job", lambda _job_id: dict(state))
+    monkeypatch.setattr(
+        pipeline.chatgpt_browser_service,
+        "restart_browser_service",
+        lambda: restarts.append(True) or {"connected": True},
+    )
+
+    def schedule(_job_id, **changes):
+        scheduled.append(changes)
+        state["result"] = dict(changes["result_json"])
+        state["recovery_count"] += 1
+
+    monkeypatch.setattr(pipeline.db, "schedule_system_job_recovery", schedule)
+    error = pipeline.FullMovieThumbnailRetryLater(
+        "browser unavailable",
+        reason="browser_navigation",
+        recycle_browser=True,
+    )
+
+    pipeline.handle_error({"id": "r" * 32, "resume_from_step": "concepts"}, error)
+    pipeline.handle_error({"id": "r" * 32, "resume_from_step": "concepts"}, error)
+
+    assert restarts == [True]
+    assert len(scheduled) == 2
+    assert scheduled[0]["result_json"]["browser_recovery"]["recycle_count"] == 1
+    assert scheduled[0]["progress"].startswith("Đã tự khởi động lại")
+
+
+def test_chatgpt_busy_retry_does_not_recycle_browser(monkeypatch):
+    scheduled = []
+    monkeypatch.setattr(pipeline.security_logging, "safe_user_error", lambda *_args: "safe")
+    monkeypatch.setattr(
+        pipeline.db,
+        "get_system_job",
+        lambda _job_id: {"recovery_count": 0, "result": {}},
+    )
+    monkeypatch.setattr(
+        pipeline.db,
+        "schedule_system_job_recovery",
+        lambda _job_id, **changes: scheduled.append(changes),
+    )
+    monkeypatch.setattr(
+        pipeline.chatgpt_browser_service,
+        "restart_browser_service",
+        lambda: pytest.fail("busy retry must not restart the browser"),
+    )
+
+    pipeline.handle_error(
+        {"id": "s" * 32, "resume_from_step": "concepts"},
+        pipeline.FullMovieThumbnailRetryLater(
+            "busy",
+            reason="chatgpt_busy",
+        ),
+    )
+
+    assert len(scheduled) == 1
+
+
+def test_browser_navigation_exhaustion_reports_browser_unavailable(monkeypatch):
+    updates = []
+    monkeypatch.setattr(pipeline.security_logging, "safe_user_error", lambda *_args: "safe")
+    monkeypatch.setattr(
+        pipeline.db,
+        "get_system_job",
+        lambda _job_id: {
+            "recovery_count": pipeline.MAX_CHATGPT_RECOVERIES,
+            "result": {"browser_recovery": {"recycle_count": 1}},
+        },
+    )
+    monkeypatch.setattr(
+        pipeline.db,
+        "update_system_job",
+        lambda job_id, **changes: updates.append((job_id, changes)) or changes,
+    )
+    monkeypatch.setattr(
+        pipeline.chatgpt_browser_service,
+        "restart_browser_service",
+        lambda: pytest.fail("exhausted retry must not restart the browser"),
+    )
+
+    pipeline.handle_error(
+        {"id": "u" * 32, "resume_from_step": "concepts"},
+        pipeline.FullMovieThumbnailRetryLater(
+            "browser unavailable",
+            reason="browser_navigation",
+            recycle_browser=True,
+        ),
+    )
+
+    changes = updates[0][1]
+    assert changes["status"] == "paused"
+    assert changes["progress"].startswith("Trình duyệt ChatGPT chưa sẵn sàng")
+    assert changes["result_json"]["attention_required"] == "chatgpt_browser_unavailable"
+
+
+def test_worker_resume_resets_recovery_and_preserves_checkpoint_metadata(monkeypatch):
+    updates = []
+    monkeypatch.setattr(
+        worker.db,
+        "get_system_job",
+        lambda _job_id: {
+            "id": "t" * 32,
+            "job_type": worker.JOB_TYPE,
+            "status": "paused",
+            "result": {
+                "attention_required": "chatgpt_browser_unavailable",
+                "details": {"reason": "browser_navigation"},
+                "browser_recovery": {"recycle_count": 1},
+                "checkpoint_marker": "keep",
+            },
+        },
+    )
+    monkeypatch.setattr(
+        worker.db,
+        "update_system_job",
+        lambda job_id, **changes: updates.append((job_id, changes)) or changes,
+    )
+
+    resumed = worker.resume("t" * 32)
+
+    assert resumed["status"] == "queued"
+    assert resumed["recovery_count"] == 0
+    assert resumed["result_json"] == {"checkpoint_marker": "keep"}
 
 
 def test_attention_error_pauses_instead_of_failing(monkeypatch):

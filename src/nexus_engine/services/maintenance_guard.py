@@ -441,9 +441,11 @@ def _list_cleanup_database_blockers() -> tuple[list[dict[str, Any]], list[str]]:
             SELECT CAST(id AS TEXT) AS id, 'fb_crosspost' AS job_type,
                    status, NULL AS video_id, updated_at
             FROM fb_crossposter_queue
+            -- Exclude passive 'verifying' (remote Meta calendar wait after submission)
+            -- so future-scheduled posts do not block system cleanup indefinitely.
             WHERE status IN (
                 'queued', 'downloading', 'uploading', 'processing', 'running',
-                'retryable', 'verifying'
+                'retryable'
             )
               AND datetime(updated_at) >= datetime('now', '-15 minutes')
             """,

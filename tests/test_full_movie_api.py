@@ -174,6 +174,7 @@ def test_job_center_exposes_full_movie_thumbnail_controls():
     )
 
     assert running["type_label"] == "Tạo thumbnail phim"
+    assert running["recovery_limit"] == 5
     assert running["can_pause"] is True
     assert running["can_cancel"] is True
     assert paused["can_resume"] is True

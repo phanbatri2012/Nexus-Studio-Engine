@@ -24,6 +24,8 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from nexus_engine.services.channel_scanner_service import channel_browser_session, cleanup_owned_page
 from nexus_engine.services.facebook_schedule_policy import validate_meta_schedule_epoch
+from nexus_engine.services import human_behavior as hb
+import random
 
 logger = logging.getLogger(__name__)
 
@@ -1108,9 +1110,9 @@ async def _set_and_verify_schedule_controls(
             ):
                 await control.click()
                 await control.press("Control+A")
-                await control.press_sequentially(value, delay=35)
+                await control.press_sequentially(value, delay=random.randint(30, 65))
                 await control.press("Tab")
-                await asyncio.sleep(0.2)
+                await asyncio.sleep(hb.sample_human_delay(0.15, 0.35))
 
             date_value = (await date_input.input_value() or "").strip()
             hour_value = str(await hour_input.get_attribute("aria-valuenow") or "").strip()
@@ -1295,7 +1297,7 @@ async def read_meta_calendar_occupancy_via_gpm(
         page = await context.new_page()
         try:
             await page.goto(calendar_url, wait_until="domcontentloaded", timeout=45000)
-            await asyncio.sleep(3.0)
+            await asyncio.sleep(hb.sample_human_delay(2.2, 4.0))
             if "content_calendar" not in str(page.url or ""):
                 raise FbBrowserAutomationError(
                     "Không mở được Meta Content Calendar trong GPM Profile",
@@ -1309,7 +1311,7 @@ async def read_meta_calendar_occupancy_via_gpm(
             ).first
             if await week_button.is_visible():
                 await week_button.click()
-                await asyncio.sleep(0.8)
+                await asyncio.sleep(hb.sample_human_delay(0.5, 1.2))
             today_button = page.locator(
                 '[role="button"]:has-text("Hôm nay"), button:has-text("Hôm nay"), '
                 '[role="button"]:has-text("Today"), button:has-text("Today")'
@@ -1321,7 +1323,7 @@ async def read_meta_calendar_occupancy_via_gpm(
                     can_resume=True,
                 )
             await today_button.click()
-            await asyncio.sleep(1.0)
+            await asyncio.sleep(hb.sample_human_delay(0.7, 1.4))
 
             occupancy: dict[int, dict[str, Any]] = {}
             for week_offset in range(max_weeks):
@@ -1338,7 +1340,7 @@ async def read_meta_calendar_occupancy_via_gpm(
                             can_resume=True,
                         )
                     await next_button.click()
-                    await asyncio.sleep(1.2)
+                    await asyncio.sleep(hb.sample_human_delay(0.8, 1.6))
                 cards = await _read_visible_calendar_cards(page)
                 week_start = first_week_start + datetime.timedelta(days=week_offset * 7)
                 for slot in _calendar_cards_to_occupancy(
@@ -1408,26 +1410,39 @@ async def _verify_calendar_schedule(
         await asyncio.sleep(2.0 if verification_attempt == 0 else 3.0)
         candidates = page.locator("[aria-label]")
         observed = []
-        for index in range(await candidates.count()):
+        candidate_count = min(int(await candidates.count()), 2000)
+        for index in range(candidate_count):
             card = candidates.nth(index)
-            aria_label = str(await card.get_attribute("aria-label") or "")
-            if not aria_label.startswith(clean_title) or not await card.is_visible():
+            aria_label = str(await card.get_attribute("aria-label") or "").strip()
+            title_match = bool(
+                aria_label
+                and (
+                    aria_label.startswith(clean_title)
+                    or clean_title.startswith(aria_label)
+                    or clean_title in aria_label
+                    or aria_label in clean_title
+                )
+            )
+            if not title_match or not await card.is_visible():
                 continue
-            card_time = (await card.inner_text() or "").strip()
+            card_raw_text = str(await card.inner_text() or "").strip()
+            time_match = re.search(r"(?<!\d)([01]?\d|2[0-3]):[0-5]\d(?!\d)", card_raw_text)
+            card_time = time_match.group(0) if time_match else ""
             platforms = await card.locator("img").evaluate_all(
                 "els => els.map(el => el.alt).filter(Boolean)"
             )
             column_index = await card.evaluate(
                 """el => {
                     let node = el;
-                    while (node && node.parentElement) {
+                    for (let depth = 0; node && node.parentElement && depth < 12; depth += 1) {
                         const parent = node.parentElement;
                         const siblings = Array.from(parent.children).filter(child => {
                             const rect = child.getBoundingClientRect();
                             return rect.width > 100 && rect.height > 100;
                         });
-                        if (siblings.length === 7 && siblings.includes(node)) {
-                            return siblings.indexOf(node);
+                        if (siblings.length === 7) {
+                            const directChild = siblings.find(child => child === node || child.contains(node));
+                            if (directChild) return siblings.indexOf(directChild);
                         }
                         node = parent;
                     }
@@ -1438,13 +1453,11 @@ async def _verify_calendar_schedule(
                 "time": card_time,
                 "platforms": platforms,
                 "column_index": int(column_index),
+                "raw_text": card_raw_text[:100],
             }
             observed.append(evidence)
-            if (
-                card_time == expected_time
-                and "Facebook" in platforms
-                and int(column_index) == expected_column
-            ):
+            col_matches = (int(column_index) == expected_column) or (int(column_index) == -1)
+            if card_time == expected_time and col_matches:
                 return {
                     "verified": True,
                     "matches_requested": True,
@@ -1456,13 +1469,18 @@ async def _verify_calendar_schedule(
 
     target_week_start = expected.date() - datetime.timedelta(days=expected_column)
     for evidence in observed:
-        if "Facebook" not in evidence["platforms"] or not 0 <= evidence["column_index"] <= 6:
+        if not evidence.get("time"):
             continue
         try:
             actual_time = datetime.datetime.strptime(evidence["time"], "%H:%M").time()
         except ValueError:
             continue
-        actual_date = target_week_start + datetime.timedelta(days=evidence["column_index"])
+        col_idx = (
+            evidence["column_index"]
+            if 0 <= evidence.get("column_index", -1) <= 6
+            else expected_column
+        )
+        actual_date = target_week_start + datetime.timedelta(days=col_idx)
         actual_datetime = datetime.datetime.combine(
             actual_date,
             actual_time,
@@ -1470,7 +1488,9 @@ async def _verify_calendar_schedule(
         )
         return {
             "verified": True,
-            "matches_requested": False,
+            "matches_requested": bool(
+                evidence["time"] == expected_time and col_idx == expected_column
+            ),
             "source": "meta_calendar",
             "date": actual_date.isoformat(),
             "actual_scheduled_timestamp": int(actual_datetime.timestamp()),
@@ -1972,9 +1992,9 @@ async def schedule_reel_via_gpm(
                         await page.keyboard.press("Control+A")
                         await page.keyboard.press("Backspace")
                         await page.keyboard.insert_text(clean_caption)
-                        await asyncio.sleep(1.0)
+                        await asyncio.sleep(hb.sample_human_delay(0.7, 1.4))
                         await page.keyboard.press("Escape")
-                        await asyncio.sleep(0.5)
+                        await asyncio.sleep(hb.sample_human_delay(0.3, 0.7))
                 except Exception as cap_err:
                     logger.warning("Lỗi khi điền caption: %s", cap_err)
 
@@ -2026,9 +2046,9 @@ async def schedule_reel_via_gpm(
                                 continue
                             await tag_input.click()
                             await tag_input.fill(clean_t)
-                            await asyncio.sleep(0.3)
+                            await asyncio.sleep(hb.sample_human_delay(0.2, 0.5))
                             await page.keyboard.press("Enter")
-                            await asyncio.sleep(0.5)
+                            await asyncio.sleep(hb.sample_human_delay(0.3, 0.7))
                         await page.keyboard.press("Escape")
                         await asyncio.sleep(0.5)
                 except Exception as tag_err:

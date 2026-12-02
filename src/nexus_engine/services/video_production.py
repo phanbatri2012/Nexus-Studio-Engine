@@ -71,6 +71,7 @@ FLOW_IMAGE_RECONCILIATION_TTL_SECONDS = 600.0
 FLOW_VIDEO_RECONCILIATION_TTL_SECONDS = 900.0
 FLOW_MEDIA_RECONCILIATION_POLL_SECONDS = 30.0
 FLOW_IMAGE_TRANSIENT_RETRY_DELAYS_SECONDS = (30.0, 60.0, 120.0)
+FLOW_IMAGE_RATE_LIMIT_RETRY_DELAYS_SECONDS = (60.0, 120.0, 240.0)
 FLOW_REMOTE_MAX_IN_FLIGHT = 4
 MAX_FLOW_IMAGE_SUBMISSION_ATTEMPTS = 5
 MAX_FLOW_FAILURE_HISTORY = 5
@@ -114,6 +115,13 @@ def _seconds_until(value: object) -> float:
     if parsed is None:
         return 0.0
     return max(0.0, (parsed - dt.datetime.now(dt.timezone.utc)).total_seconds())
+
+
+def _seconds_since(value: object) -> float:
+    parsed = _parse_utc_timestamp(value)
+    if parsed is None:
+        return 0.0
+    return max(0.0, (dt.datetime.now(dt.timezone.utc) - parsed).total_seconds())
 
 
 async def _best_effort_cancel_flow_request(worker, request_key: str) -> bool:
@@ -2079,6 +2087,7 @@ async def _generate_scene_image_async(
         FlowImageCreditExhausted,
         FlowImageNeedsAttention,
         FlowImagePending,
+        FlowRateLimitError,
         FlowUiStateError,
     )
 
@@ -2465,7 +2474,7 @@ async def _generate_scene_image_async(
                         deadline_seconds=FLOW_IMAGE_RECONCILIATION_TTL_SECONDS,
                     )
                 except FlowGenerationError as first_error:
-                    if isinstance(first_error, FlowCreditExhausted):
+                    if isinstance(first_error, (FlowCreditExhausted, FlowRateLimitError)):
                         raise
                     if safe_prompt_used:
                         raise
@@ -2652,6 +2661,18 @@ async def _generate_scene_image_async(
             dt.datetime.now(dt.timezone.utc)
             + dt.timedelta(seconds=FLOW_MEDIA_RECONCILIATION_POLL_SECONDS)
         ).isoformat()
+        previous_poll_count = _bounded_non_negative_int(
+            existing_metadata.get("reconciliation_poll_count")
+        )
+        reconciliation_poll_count = previous_poll_count + (
+            1
+            if (
+                is_reconciliation_checkpoint
+                or is_intent_reconciliation
+                or is_legacy_processing_checkpoint
+            )
+            else 0
+        )
         db.upsert_video_artifact(
             video_id=video_id,
             artifact_type=artifact_type,
@@ -2664,6 +2685,7 @@ async def _generate_scene_image_async(
                 "flow_receipt": pending_receipt or receipt,
                 "queued_since": queued_since,
                 "next_retry_at": next_retry_at,
+                "reconciliation_poll_count": reconciliation_poll_count,
                 "reason_code": str(exc.reason_code or "flow_image_pending"),
                 "terminal": False,
                 "legacy_prompt_reconciliation": bool(
@@ -2681,6 +2703,7 @@ async def _generate_scene_image_async(
         )
         exc.queued_since = queued_since
         exc.next_retry_at = next_retry_at
+        exc.reconciliation_poll_count = reconciliation_poll_count
         exc.retry_delay_seconds = FLOW_MEDIA_RECONCILIATION_POLL_SECONDS
         exc.pending_image_scene_indices = [int(scene.get("index", 0))]
         raise
@@ -2689,6 +2712,64 @@ async def _generate_scene_image_async(
             exc = FlowUiStateError(
                 "Mất kết nối CDP tới Google Flow; checkpoint đã được giữ để tự thử lại.",
                 reason_code="flow_cdp_disconnected",
+            )
+        if isinstance(exc, FlowRateLimitError):
+            rate_limit_retry_count = _bounded_non_negative_int(
+                existing_metadata.get("rate_limit_retry_count")
+            )
+            rate_limit_meta = dict(checkpoint_metadata)
+            if (
+                not is_reconciliation_checkpoint
+                and not is_intent_reconciliation
+                and _bounded_non_negative_int(rate_limit_meta.get("submission_count")) > 0
+            ):
+                refunded = _bounded_non_negative_int(rate_limit_meta.get("submission_count")) - 1
+                rate_limit_meta["submission_count"] = refunded
+                rate_limit_meta["generation_attempt"] = refunded
+            rate_limit_meta["flow_receipt"] = None
+            rate_limit_meta["flow_submission_intent"] = None
+            if rate_limit_retry_count < len(FLOW_IMAGE_RATE_LIMIT_RETRY_DELAYS_SECONDS):
+                retry_delay = FLOW_IMAGE_RATE_LIMIT_RETRY_DELAYS_SECONDS[
+                    rate_limit_retry_count
+                ]
+                next_retry_at = (
+                    dt.datetime.now(dt.timezone.utc)
+                    + dt.timedelta(seconds=retry_delay)
+                ).isoformat()
+                rate_limit_meta = _flow_failure_metadata(
+                    rate_limit_meta,
+                    exc,
+                    stage="rate_limit",
+                    reason_code="flow_rate_limit",
+                )
+                rate_limit_meta.update(
+                    {
+                        "rate_limit_retry_count": rate_limit_retry_count + 1,
+                        "next_retry_at": next_retry_at,
+                        "terminal": False,
+                    }
+                )
+                db.upsert_video_artifact(
+                    video_id=video_id,
+                    artifact_type=artifact_type,
+                    path=str(target),
+                    content_hash=content_hash,
+                    status="retry_wait",
+                    mime_type="image/png",
+                    metadata=rate_limit_meta,
+                )
+                raise FlowImagePending(
+                    f"Google Flow yêu cầu gửi chậm lại; sẽ tự thử lại sau {int(retry_delay)}s.",
+                    reason_code="flow_image_rate_limit_wait",
+                    next_retry_at=next_retry_at,
+                    retry_delay_seconds=retry_delay,
+                    pending_image_scene_indices=[int(scene.get("index", 0))],
+                ) from exc
+            exc = FlowImageNeedsAttention(
+                f"Ảnh cảnh {int(scene.get('index', 0)) + 1} gặp giới hạn tốc độ gửi Google Flow "
+                f"({len(FLOW_IMAGE_RATE_LIMIT_RETRY_DELAYS_SECONDS)} lần liên tiếp): "
+                f"{security_logging.redact_sensitive(exc)}",
+                reason_code="flow_rate_limit",
             )
         transient_error_names = {
             "FlowAgentStalledError",
@@ -3934,6 +4015,7 @@ def generate_scene_media(
         from nexus_engine.services.google_flow_worker import (
             FlowAgentLimitReached,
             FlowCreditExhausted,
+            FlowGenerationError,
             FlowGenerationTimeout,
             FlowImageCreditExhausted,
             FlowImageNeedsAttention,
@@ -4356,6 +4438,8 @@ def generate_scene_media(
             # Phase 1A: Universal Reconciliation for all pending/in-flight scene checkpoints
             # Collect any scenes that were already submitted and may have completed on Flow,
             # regardless of scene index order, and without letting a failure on one scene block others.
+            batch_rate_limit_delay: float | None = None
+            batch_rate_limit_next_retry_at = ""
             for position, scene in enumerate(scenes):
                 if validated_images[position] is not None:
                     continue
@@ -4371,6 +4455,19 @@ def generate_scene_media(
                     if isinstance(current_artifact.get("metadata"), dict)
                     else {}
                 )
+                if (
+                    current_status == "retry_wait"
+                    and str(current_meta.get("last_reason_code") or current_meta.get("reason_code") or "") == "flow_rate_limit"
+                ):
+                    wait_rem = _seconds_until(current_meta.get("next_retry_at"))
+                    if wait_rem > 0:
+                        batch_rate_limit_delay = (
+                            wait_rem
+                            if batch_rate_limit_delay is None
+                            else max(batch_rate_limit_delay, wait_rem)
+                        )
+                        if not batch_rate_limit_next_retry_at:
+                            batch_rate_limit_next_retry_at = str(current_meta.get("next_retry_at") or "")
                 has_pending_token = bool(
                     current_meta.get("flow_receipt")
                     or current_meta.get("flow_submission_intent")
@@ -4410,16 +4507,41 @@ def generate_scene_media(
                         validation.path,
                     )
                 except FlowImagePending as exc:
+                    if getattr(exc, "reason_code", "") == "flow_image_rate_limit_wait":
+                        delay_val = float(getattr(exc, "retry_delay_seconds", 60.0) or 60.0)
+                        batch_rate_limit_delay = (
+                            delay_val
+                            if batch_rate_limit_delay is None
+                            else max(batch_rate_limit_delay, delay_val)
+                        )
+                        if getattr(exc, "next_retry_at", ""):
+                            batch_rate_limit_next_retry_at = str(exc.next_retry_at)
                     receipt = (current_meta or {}).get("flow_receipt")
                     deadline_passed = bool(
                         isinstance(receipt, dict)
                         and receipt.get("deadline_at")
                         and _seconds_until(receipt.get("deadline_at")) <= 0
                     )
-                    if getattr(exc, "reason_code", "") == "flow_image_prompt_missing" and deadline_passed:
+                    submitted_at_val = (
+                        receipt.get("submitted_at")
+                        if isinstance(receipt, dict)
+                        else None
+                    ) or (
+                        current_meta.get("flow_submission_intent", {}).get("started_at")
+                        if isinstance(current_meta.get("flow_submission_intent"), dict)
+                        else None
+                    )
+                    elapsed_since_submit = (
+                        _seconds_since(submitted_at_val)
+                        if submitted_at_val
+                        else 999.0
+                    )
+                    is_prompt_missing = getattr(exc, "reason_code", "") == "flow_image_prompt_missing"
+                    if is_prompt_missing and (deadline_passed or elapsed_since_submit >= 60.0):
                         logger.info(
-                            "flow_reconcile media=image scene=%s state=prompt_missing_and_deadline_passed; clearing stale receipt to re-dispatch in Phase 1B",
+                            "flow_reconcile media=image scene=%s state=prompt_missing_and_reconcile_expired elapsed=%.1fs; clearing stale receipt to re-dispatch in Phase 1B",
                             scene_index,
+                            elapsed_since_submit,
                         )
                         target_path = str((current_artifact or {}).get("path") or "")
                         content_hash_val = str((current_artifact or {}).get("content_hash") or "")
@@ -4447,6 +4569,22 @@ def generate_scene_media(
                         scene_index,
                         exc,
                     )
+                    target_path = str((current_artifact or {}).get("path") or "")
+                    content_hash_val = str((current_artifact or {}).get("content_hash") or "")
+                    db.upsert_video_artifact(
+                        video_id=video_id,
+                        artifact_type=artifact_type,
+                        path=target_path,
+                        content_hash=content_hash_val,
+                        status="queued",
+                        mime_type="image/png",
+                        metadata={
+                            **current_meta,
+                            "flow_receipt": None,
+                            "flow_submission_intent": None,
+                            "reason_code": "flow_generation_timeout",
+                        },
+                    )
                     refresh_artifact(artifact_type)
                 except (FlowImageNeedsAttention, FlowCreditExhausted, FlowAgentLimitReached) as exc:
                     logger.error(
@@ -4456,6 +4594,56 @@ def generate_scene_media(
                     )
                     refresh_artifact(artifact_type)
                     raise
+                except FlowGenerationError as exc:
+                    logger.warning(
+                        "flow_reconcile media=image scene=%s state=reconcile_generation_error detail=%s; clearing receipt for retry",
+                        scene_index,
+                        exc,
+                    )
+                    submission_count = _bounded_non_negative_int(
+                        current_meta.get("submission_count")
+                        or current_meta.get("flow_submission_count")
+                    )
+                    updated_meta = _flow_failure_metadata(
+                        current_meta,
+                        exc,
+                        stage="reconcile_image",
+                        reason_code="flow_generation_error",
+                    )
+                    target_path = str((current_artifact or {}).get("path") or "")
+                    content_hash_val = str((current_artifact or {}).get("content_hash") or "")
+                    if submission_count >= MAX_FLOW_IMAGE_SUBMISSION_ATTEMPTS:
+                        updated_meta["terminal"] = True
+                        updated_meta["flow_receipt"] = None
+                        updated_meta["flow_submission_intent"] = None
+                        db.upsert_video_artifact(
+                            video_id=video_id,
+                            artifact_type=artifact_type,
+                            path=target_path,
+                            content_hash=content_hash_val,
+                            status="failed",
+                            mime_type="image/png",
+                            metadata=updated_meta,
+                        )
+                        refresh_artifact(artifact_type)
+                        raise FlowImageNeedsAttention(
+                            f"Scene {scene_index} đạt giới hạn {MAX_FLOW_IMAGE_SUBMISSION_ATTEMPTS} lần thử tạo ảnh: {exc}",
+                            reason_code="flow_max_attempts_exceeded",
+                        ) from exc
+                    else:
+                        updated_meta["flow_receipt"] = None
+                        updated_meta["flow_submission_intent"] = None
+                        updated_meta["safe_prompt_used"] = True
+                        db.upsert_video_artifact(
+                            video_id=video_id,
+                            artifact_type=artifact_type,
+                            path=target_path,
+                            content_hash=content_hash_val,
+                            status="queued",
+                            mime_type="image/png",
+                            metadata=updated_meta,
+                        )
+                        refresh_artifact(artifact_type)
                 except Exception as exc:
                     logger.warning(
                         "flow_reconcile media=image scene=%s state=reconcile_check_error detail=%s",
@@ -4505,6 +4693,15 @@ def generate_scene_media(
                 # If this scene was already reconciled and marked pending with remaining retry_wait in Phase 1A, skip re-submitting in this pass
                 if any(int(item.get("scene_index", -1)) == scene_index for item in pending_images):
                     continue
+                if batch_rate_limit_delay is not None:
+                    pending_images.append(
+                        {
+                            "scene_index": scene_index,
+                            "next_retry_at": batch_rate_limit_next_retry_at,
+                            "retry_delay_seconds": batch_rate_limit_delay,
+                        }
+                    )
+                    continue
 
                 try:
                     validation_result = await _submit_scene_image_with_model_fallback(
@@ -4513,6 +4710,15 @@ def generate_scene_media(
                         reference_id,
                     )
                 except FlowImagePending as exc:
+                    if getattr(exc, "reason_code", "") == "flow_image_rate_limit_wait":
+                        delay_val = float(getattr(exc, "retry_delay_seconds", 60.0) or 60.0)
+                        batch_rate_limit_delay = (
+                            delay_val
+                            if batch_rate_limit_delay is None
+                            else max(batch_rate_limit_delay, delay_val)
+                        )
+                        if getattr(exc, "next_retry_at", ""):
+                            batch_rate_limit_next_retry_at = str(exc.next_retry_at)
                     refresh_artifact(artifact_type)
                     append_pending(pending_images, exc, scene_index)
                     continue

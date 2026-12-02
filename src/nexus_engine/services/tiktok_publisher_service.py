@@ -18,6 +18,8 @@ from typing import Any
 
 import nexus_engine.services.database as db
 from nexus_engine.services.channel_scanner_service import channel_browser_session, cleanup_owned_page
+from nexus_engine.services import human_behavior as hb
+import random
 
 logger = logging.getLogger(__name__)
 
@@ -59,7 +61,7 @@ async def upload_video_via_gpm(
                 wait_until="domcontentloaded",
                 timeout=int(timeout_seconds * 1000),
             )
-            await asyncio.sleep(2.0)
+            await asyncio.sleep(hb.sample_human_delay(1.5, 3.0))
 
             # Check if login is required
             if "/login" in page.url or await page.locator("text='Log in'").is_visible(timeout=3000):
@@ -100,7 +102,7 @@ async def upload_video_via_gpm(
             logger.info("Đã đưa file video vào input upload TikTok, đang chờ xử lý...")
 
             # Wait for upload processing container
-            await asyncio.sleep(5.0)
+            await asyncio.sleep(hb.sample_human_delay(3.5, 6.0))
 
             # Fill caption / description editor
             caption_editor = page.locator(
@@ -109,10 +111,11 @@ async def upload_video_via_gpm(
             if await caption_editor.first.is_visible(timeout=10000):
                 try:
                     await caption_editor.first.click()
+                    await asyncio.sleep(hb.sample_human_delay(0.2, 0.5))
                     await page.keyboard.press("Control+A")
                     await page.keyboard.press("Backspace")
                     if full_caption:
-                        await page.keyboard.type(full_caption[:2000], delay=20)
+                        await page.keyboard.type(full_caption[:2000], delay=random.randint(35, 95))
                 except Exception as cap_err:
                     logger.warning("Không thể nhập caption tự động: %s", cap_err)
 
@@ -123,7 +126,7 @@ async def upload_video_via_gpm(
             if await post_btn.first.is_visible(timeout=10000):
                 # Click post
                 await post_btn.first.click()
-                await asyncio.sleep(4.0)
+                await asyncio.sleep(hb.sample_human_delay(3.0, 5.5))
                 logger.info("Đã bấm nút Đăng video lên TikTok!")
 
             result = {

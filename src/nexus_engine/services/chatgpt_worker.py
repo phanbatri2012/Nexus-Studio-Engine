@@ -5,6 +5,7 @@ import base64
 import copy
 import html
 import json
+import logging
 import os
 import re
 import unicodedata
@@ -57,6 +58,9 @@ from nexus_engine.services.browser_diagnostics import (
     capture_browser_diagnostics_sync,
     detect_browser_blockers,
 )
+
+
+logger = logging.getLogger(__name__)
 
 
 if sys.platform == "win32":
@@ -4580,9 +4584,15 @@ def send_prompt(
     reference_image_base64: str | None = None,
     on_prompt_submitted: Callable[[], None] | None = None,
     reference_files: list[str] | None = None,
+    response_timeout_seconds: int | None = None,
 ) -> str:
     validate_prompt_text(prompt_text)
     valid_reference_files = _resolve_reference_files(reference_files)
+    response_timeout = (
+        CHATGPT_RESPONSE_TIMEOUT_SECONDS
+        if response_timeout_seconds is None
+        else max(10, min(int(response_timeout_seconds), CHATGPT_RESPONSE_TIMEOUT_SECONDS))
+    )
 
     # Recover a transient ChatGPT full-page load failure before touching the
     # composer. This is shared by every prompt-driven workflow.
@@ -4601,7 +4611,7 @@ def send_prompt(
             """() => {
                 return document.querySelector('[data-testid="stop-button"], button[aria-label*="Stop"], button[aria-label*="Dừng"]') === null;
             }""",
-            timeout=CHATGPT_RESPONSE_TIMEOUT_SECONDS * 1000
+            timeout=response_timeout * 1000
         )
     except Exception:
         raise Exception(
@@ -4833,6 +4843,7 @@ def send_prompt(
         submitted_prompt_text=prompt_text,
         excluded_message_ids=previous_message_ids,
         allow_empty_response=allow_empty_response,
+        timeout=response_timeout,
     )
 
 
@@ -7893,7 +7904,10 @@ def generate_comment_replies(
 ) -> dict[str, str]:
     """Draft replies inside the video's existing ChatGPT conversation only."""
     from nexus_engine.services.youtube_comments import (
+        CommentReplyFormatError,
+        YouTubeCommentsError,
         build_comment_reply_prompt,
+        build_comment_reply_repair_prompt,
         parse_comment_reply_response,
     )
 
@@ -7916,16 +7930,84 @@ def generate_comment_replies(
         )
         check_chatgpt_page_attention(page)
         ensure_expected_conversation_page(page.url, conversation_url)
-        response_text = send_prompt(
-            page,
-            build_comment_reply_prompt(
-                comments,
-                reply_instruction,
-                recent_replies,
-                market_timezone=market_timezone,
-            ),
+        prompt = build_comment_reply_prompt(
+            comments,
+            reply_instruction,
+            recent_replies,
+            market_timezone=market_timezone,
         )
-        return parse_comment_reply_response(response_text, expected_ids)
+        response_text = send_prompt(page, prompt)
+        replies: dict[str, str] = {}
+
+        def merge_candidate(candidate_text: str, stage: str) -> None:
+            try:
+                parsed = parse_comment_reply_response(candidate_text, expected_ids)
+            except YouTubeCommentsError as exc:
+                logger.warning(
+                    "Comment reply JSON rejected: stage=%s response_chars=%d "
+                    "missing_count=%d error_type=%s",
+                    stage,
+                    len(str(candidate_text or "")),
+                    len(expected_ids - replies.keys()),
+                    type(exc).__name__,
+                )
+                return
+            replies.update(parsed)
+
+        merge_candidate(response_text, "dom")
+        if expected_ids <= replies.keys():
+            return replies
+
+        try:
+            backend_response = recover_assistant_response_from_backend(
+                page,
+                expected_user_text=prompt,
+            ).strip()
+        except ChatGPTAttentionRequiredError:
+            raise
+        except Exception as exc:
+            logger.warning(
+                "Comment reply backend recovery failed: error_type=%s",
+                type(exc).__name__,
+            )
+            backend_response = ""
+        if backend_response and backend_response != response_text:
+            merge_candidate(backend_response, "backend")
+        if expected_ids <= replies.keys():
+            return replies
+
+        missing_ids = expected_ids - replies.keys()
+        repaired_text = send_prompt(
+            page,
+            build_comment_reply_repair_prompt(missing_ids),
+        )
+        try:
+            repaired_replies = parse_comment_reply_response(
+                repaired_text,
+                missing_ids,
+            )
+        except YouTubeCommentsError as exc:
+            logger.warning(
+                "Comment reply repair rejected: response_chars=%d missing_count=%d "
+                "error_type=%s",
+                len(str(repaired_text or "")),
+                len(missing_ids),
+                type(exc).__name__,
+            )
+            raise CommentReplyFormatError(
+                "ChatGPT không trả về đủ câu trả lời JSON sau một lần tự sửa."
+            ) from exc
+        replies.update(repaired_replies)
+        remaining_ids = expected_ids - replies.keys()
+        if remaining_ids:
+            logger.warning(
+                "Comment reply repair remained incomplete: missing_count=%d",
+                len(remaining_ids),
+            )
+            raise CommentReplyFormatError(
+                "ChatGPT không trả về đủ câu trả lời JSON sau một lần tự sửa."
+            )
+        return replies
 
 
 def initialize_comment_video_chat(

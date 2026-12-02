@@ -526,6 +526,12 @@ class DownloadJobManager:
             "quiet": True,
             "no_warnings": True,
             "max_filesize": MAX_VIDEO_FILESIZE_BYTES,
+            "extractor_args": {
+                "youtube": {
+                    "player_client": ["android_creator", "tv_embedded"],
+                    "lang": ["vi"],
+                },
+            },
             "progress_hooks": [progress_hook],
             "postprocessor_hooks": [postprocessor_hook],
         }

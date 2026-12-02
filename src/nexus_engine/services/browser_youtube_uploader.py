@@ -24,6 +24,7 @@ from zoneinfo import ZoneInfo
 
 from nexus_engine.services.channel_scanner_service import channel_browser_session, cleanup_owned_page
 from nexus_engine.services.browser_diagnostics import capture_browser_diagnostics_async
+from nexus_engine.services import human_behavior as hb
 
 logger = logging.getLogger(__name__)
 
@@ -401,8 +402,10 @@ async def _ensure_altered_content_controls_visible(page, timeout_ms: int = 10000
 async def _fill_single_element(page, element, text: str) -> bool:
     try:
         await element.click()
+        await asyncio.sleep(hb.sample_human_delay(0.08, 0.22))
         await page.keyboard.press("Control+A")
         await page.keyboard.press("Backspace")
+        await asyncio.sleep(hb.sample_human_delay(0.06, 0.15))
         try:
             await element.fill(text)
             return True
@@ -4239,12 +4242,12 @@ async def upload_video_via_browser(
                             clean_t = str(t_item).strip()
                             if clean_t:
                                 try:
-                                    await tag_el.type(clean_t, delay=10)
+                                    await tag_el.type(clean_t, delay=random.randint(25, 65))
                                 except Exception:
-                                    await page.keyboard.type(clean_t, delay=10)
+                                    await page.keyboard.type(clean_t, delay=random.randint(25, 65))
                                 await page.keyboard.press("Enter")
-                                await asyncio.sleep(0.05)
-                        await asyncio.sleep(1.0)
+                                await asyncio.sleep(hb.sample_human_delay(0.04, 0.12))
+                        await asyncio.sleep(hb.sample_human_delay(0.7, 1.4))
                         tags_container = await page.query_selector(
                             "ytcp-uploads-dialog #tags-container, "
                             "ytcp-video-upload-dialog #tags-container"
@@ -5278,7 +5281,7 @@ async def make_video_public_via_browser(
             edit_url = f"https://studio.youtube.com/video/{clean_vid_id}/edit"
             logger.info("Mở trang chỉnh sửa video YouTube Studio: %s", edit_url)
             await page.goto(edit_url, wait_until="domcontentloaded", timeout=45000)
-            await asyncio.sleep(2.0)
+            await asyncio.sleep(hb.sample_human_delay(1.5, 2.8))
 
             # 1. Click Visibility dropdown trigger
             visibility_trigger_selectors = [
@@ -5294,7 +5297,7 @@ async def make_video_public_via_browser(
             trigger_clicked = await _safe_click(page, visibility_trigger_selectors, timeout_ms=10000)
             if not trigger_clicked:
                 raise BrowserUploadError("Không tìm thấy mục Chế độ hiển thị trên trang chỉnh sửa YouTube Studio.")
-            await asyncio.sleep(1.0)
+            await asyncio.sleep(hb.sample_human_delay(0.7, 1.5))
 
             # 2. Click Public radio button
             public_radio_selectors = [
@@ -5306,7 +5309,7 @@ async def make_video_public_via_browser(
             radio_clicked = await _safe_click(page, public_radio_selectors, timeout_ms=8000)
             if not radio_clicked:
                 raise BrowserUploadError("Không thể chọn radio 'Công khai' (Public) trong dropdown hiển thị.")
-            await asyncio.sleep(1.0)
+            await asyncio.sleep(hb.sample_human_delay(0.7, 1.5))
 
             # 3. Click Done inside visibility dialog if present
             done_selectors = [
@@ -5317,7 +5320,7 @@ async def make_video_public_via_browser(
                 "ytcp-button#done-button",
             ]
             await _safe_click(page, done_selectors, timeout_ms=5000)
-            await asyncio.sleep(1.0)
+            await asyncio.sleep(hb.sample_human_delay(0.7, 1.5))
 
             # 4. Click Save button on the edit page (top right)
             save_btn_selectors = [
@@ -5331,7 +5334,7 @@ async def make_video_public_via_browser(
             if not save_clicked:
                 logger.info("Nút Lưu không cần click hoặc đã tự động lưu.")
             else:
-                await asyncio.sleep(2.0)
+                await asyncio.sleep(hb.sample_human_delay(1.5, 2.8))
 
             logger.info("Đã chuyển video %s sang trạng thái Công khai (Public) thành công.", clean_vid_id)
             preserve_page = False

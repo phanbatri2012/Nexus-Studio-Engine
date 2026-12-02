@@ -1199,7 +1199,8 @@ function JobCenter({ onOpenVideo, refreshKey }) {
                     )}
                     {job.type !== 'flow_media_generation' && job.notification?.retry_active && job.recovery_count > 0 && !(job.processing_poll_count > 0 && job.publish_stage === 'processing') && (
                       <div style={{ color: '#4dd0e1', marginTop: '6px', fontSize: '0.8em' }}>
-                        Tự phục hồi: {job.recovery_count}/{job.recovery_limit || 3}
+                        Tự phục hồi: {job.recovery_count}
+                        {Number(job.recovery_limit) > 0 ? `/${Number(job.recovery_limit)}` : ' lần'}
                         {job.notification?.resume_step_label ? ` · ${job.notification.resume_step_label}` : ''}
                       </div>
                     )}

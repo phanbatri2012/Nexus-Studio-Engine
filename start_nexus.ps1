@@ -47,9 +47,14 @@ $vieneuRoot = if ($env:NEXUS_VIENEU_ROOT) {
     [System.IO.Path]::GetFullPath($env:NEXUS_VIENEU_ROOT).TrimEnd("\")
 }
 else {
-    [System.IO.Path]::GetFullPath(
-        (Join-Path (Split-Path $projectRoot -Parent) "VieNeu‑TTS v3_Turbo")
-    ).TrimEnd("\")
+    $vieneuParent = Split-Path $projectRoot -Parent
+    $foundVieneu = Get-ChildItem -Path $vieneuParent -Directory -Filter "VieNeu*TTS v3_Turbo" -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($foundVieneu) {
+        $foundVieneu.FullName
+    }
+    else {
+        [System.IO.Path]::GetFullPath((Join-Path $vieneuParent "VieNeu-TTS v3_Turbo")).TrimEnd("\")
+    }
 }
 $vieneuPython = Join-Path $vieneuRoot ".venv\Scripts\python.exe"
 $vieneuApiModule = Join-Path $vieneuRoot "runtime\apps\openai_speech.py"

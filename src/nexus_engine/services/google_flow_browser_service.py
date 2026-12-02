@@ -27,6 +27,7 @@ from nexus_engine.paths import DATA_DIR, PROJECT_ROOT, google_flow_profile_dir
 from nexus_engine.services import account_store, google_flow_account
 from nexus_engine.services.on_demand_browser import OnDemandBrowserLifecycle
 from nexus_engine.services.secret_store import write_private_text
+from nexus_engine.services import human_behavior as hb
 
 
 DEFAULT_GOOGLE_FLOW_PROFILE = "PROFILE_GOOGLE_FLOW_1"
@@ -44,9 +45,10 @@ SERVICE_RESTART_BACKOFF_SECONDS = (1.0, 2.0, 5.0, 10.0, 30.0)
 SERVICE_HOME_URL = "https://labs.google/fx/flow"
 SERVICE_NAVIGATION_TIMEOUT_MS = 60_000
 CDP_HOST = "127.0.0.1"
+_NATURAL_BOUNDS = hb.pick_natural_window_bounds()
 WINDOWS_BACKGROUND_BROWSER_ARGS = (
-    "--window-position=-32000,-32000",
-    "--window-size=1280,800",
+    f"--window-position={_NATURAL_BOUNDS['left']},{_NATURAL_BOUNDS['top']}",
+    f"--window-size={_NATURAL_BOUNDS['width']},{_NATURAL_BOUNDS['height']}",
     "--start-minimized",
     "--disable-background-timer-throttling",
     "--disable-backgrounding-occluded-windows",

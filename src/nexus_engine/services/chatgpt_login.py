@@ -3,6 +3,9 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import random
+
+from nexus_engine.services import human_behavior as hb
 
 logger = logging.getLogger(__name__)
 
@@ -209,8 +212,10 @@ async def _fill_and_submit(page, selector: str, value: str, timeout_ms: int = IN
     """Wait for a visible input, fill it, then click the submit button or press Enter."""
     field = page.locator(selector).first
     await field.wait_for(state="visible", timeout=timeout_ms)
+    await field.click()
+    await asyncio.sleep(hb.sample_human_delay(0.1, 0.3))
     await field.fill(value)
-    await asyncio.sleep(0.3)
+    await asyncio.sleep(hb.sample_human_delay(0.2, 0.5))
     # Press Enter (robust for Google SSO and many forms)
     await field.press("Enter")
     # Fallback to click if a submit button is explicitly visible
@@ -309,7 +314,7 @@ async def login_gpt_auto(account: dict, page) -> dict:
     logger.info("[1] Navigating to %s", CHATGPT_URL)
     await page.goto(CHATGPT_URL, wait_until="domcontentloaded", timeout=NAVIGATION_TIMEOUT_MS)
     await _wait_past_cloudflare(page)
-    await asyncio.sleep(1)
+    await asyncio.sleep(hb.sample_human_delay(0.8, 1.5))
 
     # Already logged in? (e.g. existing cookies from a previous run)
     verify = await _verify_logged_in(page)
@@ -379,7 +384,7 @@ async def login_gpt_auto(account: dict, page) -> dict:
     # --- Step 3: Email ---------------------------------------------------
     logger.info("[3] Entering email")
     await _fill_and_submit(page, SEL_EMAIL_INPUT, email)
-    await asyncio.sleep(1.5)
+    await asyncio.sleep(hb.sample_human_delay(1.2, 2.0))
 
     await _raise_known_auth_error(page, "email")
 
@@ -407,7 +412,7 @@ async def login_gpt_auto(account: dict, page) -> dict:
             picker = page.locator(f'[data-identifier="{email}"], [data-email="{email}"]').first
             if await picker.is_visible(timeout=500):
                 await picker.click(timeout=1000)
-                await asyncio.sleep(1.5)
+                await asyncio.sleep(hb.sample_human_delay(1.0, 2.0))
                 continue
         except Exception:
             pass
@@ -417,7 +422,7 @@ async def login_gpt_auto(account: dict, page) -> dict:
             next_btn = page.locator('#identifierNext button').first
             if await next_btn.is_visible(timeout=500):
                 await next_btn.click(timeout=1000)
-                await asyncio.sleep(1.5)
+                await asyncio.sleep(hb.sample_human_delay(1.0, 2.0))
                 continue
         except Exception:
             pass
@@ -428,7 +433,7 @@ async def login_gpt_auto(account: dict, page) -> dict:
             if await email_field2.is_visible(timeout=500):
                 await email_field2.fill(email)
                 await email_field2.press("Enter")
-                await asyncio.sleep(1.5)
+                await asyncio.sleep(hb.sample_human_delay(1.0, 2.0))
                 continue
         except Exception:
             pass
@@ -446,7 +451,7 @@ async def login_gpt_auto(account: dict, page) -> dict:
         await _raise_known_auth_error(page, "password-form")
         raise ChatGPTLoginError(f"Password field not found: {exc}") from exc
 
-    await asyncio.sleep(2)
+    await asyncio.sleep(hb.sample_human_delay(1.5, 2.5))
 
     await _raise_known_auth_error(page, "password")
 
@@ -461,9 +466,9 @@ async def login_gpt_auto(account: dict, page) -> dict:
         totp_code = pyotp.TOTP(totp_secret).now()
         logger.info("[5] Submitting TOTP code")
         await mfa_input.fill(totp_code)
-        await asyncio.sleep(0.3)
+        await asyncio.sleep(hb.sample_human_delay(0.2, 0.5))
         await page.locator(SEL_SUBMIT_BUTTON).first.click()
-        await asyncio.sleep(2)
+        await asyncio.sleep(hb.sample_human_delay(1.5, 2.5))
         await _raise_known_auth_error(page, "mfa")
     except (ChatGPTLoginMFAError, ChatGPTLoginError, ChatGPTLoginDeviceVerificationError):
         raise
@@ -482,7 +487,7 @@ async def login_gpt_auto(account: dict, page) -> dict:
                 f"Still on {AUTH_DOMAIN} after timeout. URL: {page.url}"
             )
 
-    await asyncio.sleep(2)
+    await asyncio.sleep(hb.sample_human_delay(1.5, 2.5))
 
     # --- Step 7: Verify --------------------------------------------------
     logger.info("[7] Verifying login")
@@ -490,7 +495,7 @@ async def login_gpt_auto(account: dict, page) -> dict:
     if not verify["logged_in"]:
         # NextAuth hydration can lag — one reload retry
         await page.reload(wait_until="domcontentloaded", timeout=NAVIGATION_TIMEOUT_MS)
-        await asyncio.sleep(3)
+        await asyncio.sleep(hb.sample_human_delay(2.0, 3.5))
         verify = await _verify_logged_in(page)
 
     if not verify["logged_in"]:
@@ -517,7 +522,7 @@ async def restore_session(cookies: list[dict], page) -> dict:
     await context.add_cookies(cookies)
     await page.goto(CHATGPT_URL, wait_until="domcontentloaded", timeout=NAVIGATION_TIMEOUT_MS)
     await _wait_past_cloudflare(page)
-    await asyncio.sleep(2)
+    await asyncio.sleep(hb.sample_human_delay(1.5, 2.5))
 
     verify = await _verify_logged_in(page)
     if not verify["logged_in"]:

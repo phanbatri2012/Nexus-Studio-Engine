@@ -92,6 +92,28 @@ class OAuthTokenRefreshError(YouTubeCommentsError):
         super().__init__(message)
 
 
+class YouTubeReconnectRequiredError(YouTubeCommentsError):
+    """Raised when a channel must complete OAuth again before any API work."""
+
+    def __init__(self, reason: str = ""):
+        normalized_reason = str(reason or "").strip()
+        if normalized_reason == "unauthorized_client":
+            message = (
+                "OAuth Client của kênh không còn dùng được. "
+                "Hãy vào Kênh & GPM và kết nối lại đúng kênh này."
+            )
+        else:
+            message = (
+                "Quyền YouTube của kênh đã hết hạn hoặc bị thu hồi. "
+                "Hãy vào Kênh & GPM và kết nối lại đúng kênh này."
+            )
+        super().__init__(message, reason=normalized_reason, transient=False)
+
+
+class CommentReplyFormatError(YouTubeCommentsError):
+    """Raised when ChatGPT cannot produce a usable structured reply batch."""
+
+
 def _read_oauth_store() -> dict:
     if not OAUTH_CONFIG_PATH.exists():
         return {"version": 2, "active_client_id": "", "clients": {}}
@@ -583,6 +605,11 @@ def access_token_for_channel(channel: dict, persist_refreshed_token, proxy: str 
             reason=last_error.reason,
             transient=True,
         ) from last_error
+    if (
+        isinstance(last_error, OAuthTokenRefreshError)
+        and last_error.error_code in {"invalid_grant", "unauthorized_client"}
+    ):
+        raise YouTubeReconnectRequiredError(last_error.error_code) from last_error
     if bound_client_id:
         raise YouTubeCommentsError(
             f"Không thể làm mới quyền cho kênh bằng OAuth Client đã liên kết. {last_error}"
@@ -1070,6 +1097,26 @@ def build_comment_reply_prompt(
     )
 
 
+def build_comment_reply_repair_prompt(missing_ids: set[str]) -> str:
+    normalized_ids = sorted(
+        {
+            str(comment_id or "").strip()
+            for comment_id in missing_ids
+            if str(comment_id or "").strip()
+        }
+    )
+    if not normalized_ids:
+        raise ValueError("Không có comment_id cần sửa lại.")
+    return (
+        "Phản hồi trước chưa đúng định dạng hoặc còn thiếu câu trả lời. "
+        "Dựa trên các bình luận đã có ngay trong lượt trước, hãy trả lời CHỈ các comment_id "
+        "sau: "
+        + json.dumps(normalized_ids, ensure_ascii=False)
+        + ". CHỈ trả về một mảng JSON hợp lệ, không markdown, không giải thích, theo mẫu "
+        '[{"comment_id":"...","reply":"..."}]. Mỗi comment_id phải xuất hiện đúng một lần.'
+    )
+
+
 def assess_comment_risk(text: str) -> tuple[str, str]:
     normalized = str(text or "")
     reasons = [
@@ -1148,33 +1195,98 @@ def validate_comment_reply(reply: str) -> str:
     return value
 
 
-def parse_comment_reply_response(response_text: str, expected_ids: set[str]) -> dict[str, str]:
+def _iter_comment_reply_items(response_text: str):
     text = str(response_text or "").strip()
-    if text.startswith("```"):
-        text = text.split("\n", 1)[-1]
-        text = text.rsplit("```", 1)[0].strip()
-    start = text.find("[")
-    end = text.rfind("]")
-    if start < 0 or end < start:
-        raise YouTubeCommentsError("ChatGPT không trả về danh sách JSON câu trả lời.")
-    try:
-        items = json.loads(text[start : end + 1])
-    except json.JSONDecodeError as exc:
-        raise YouTubeCommentsError("JSON câu trả lời của ChatGPT không hợp lệ.") from exc
+    clean_text = text
+    if clean_text.startswith("```"):
+        first_newline = clean_text.find("\n")
+        if first_newline != -1:
+            clean_text = clean_text[first_newline + 1:]
+        if clean_text.endswith("```"):
+            clean_text = clean_text[:-3].strip()
+
+    starts_with_array = clean_text.startswith("[") or text.startswith("[")
+    decoder = json.JSONDecoder()
+    index = 0
+    text_len = len(text)
+    while index < text_len:
+        marker = text[index]
+        if marker not in "[{":
+            index += 1
+            continue
+        try:
+            payload, end_offset = decoder.raw_decode(text[index:])
+            index += max(1, end_offset)
+        except json.JSONDecodeError:
+            if starts_with_array and marker == "[":
+                return
+            index += 1
+            continue
+        if isinstance(payload, list):
+            yield payload
+        elif isinstance(payload, dict):
+            found_list = False
+            for list_key in ("replies", "comments", "items", "data", "results", "answers"):
+                sub = payload.get(list_key)
+                if isinstance(sub, list):
+                    yield sub
+                    found_list = True
+                    break
+            if not found_list:
+                if "comment_id" in payload and any(k in payload for k in ("reply", "text", "answer", "content")):
+                    reply_val = payload.get("reply") or payload.get("text") or payload.get("answer") or payload.get("content")
+                    yield [{"comment_id": payload["comment_id"], "reply": reply_val}]
+                elif any(k in payload for k in ("reply", "text", "answer", "content")) and not any(isinstance(v, (dict, list)) for v in payload.values()):
+                    reply_val = payload.get("reply") or payload.get("text") or payload.get("answer") or payload.get("content")
+                    comment_id_val = payload.get("comment_id") or ""
+                    yield [{"comment_id": comment_id_val, "reply": reply_val}]
+                else:
+                    mapping_items = [
+                        {"comment_id": k, "reply": v}
+                        for k, v in payload.items()
+                        if isinstance(v, str) and not k.startswith("_")
+                    ]
+                    if mapping_items:
+                        yield mapping_items
+
+
+def parse_comment_reply_response(response_text: str, expected_ids: set[str]) -> dict[str, str]:
+    normalized_expected_ids = {
+        str(comment_id or "").strip()
+        for comment_id in expected_ids
+        if str(comment_id or "").strip()
+    }
     replies: dict[str, str] = {}
-    for item in items if isinstance(items, list) else []:
-        comment_id = str(item.get("comment_id") or "") if isinstance(item, dict) else ""
-        reply = str(item.get("reply") or "").strip() if isinstance(item, dict) else ""
-        if comment_id in expected_ids and reply:
-            replies[comment_id] = validate_comment_reply(reply)
+    saw_structured_payload = False
+    for items in _iter_comment_reply_items(response_text):
+        saw_structured_payload = True
+        for item in items:
+            comment_id = str(item.get("comment_id") or "").strip() if isinstance(item, dict) else ""
+            reply = (
+                str(
+                    item.get("reply")
+                    or item.get("text")
+                    or item.get("answer")
+                    or item.get("content")
+                    or ""
+                ).strip()
+                if isinstance(item, dict)
+                else ""
+            )
+            if not comment_id and len(normalized_expected_ids) == 1 and reply:
+                comment_id = next(iter(normalized_expected_ids))
+            if comment_id in normalized_expected_ids and reply:
+                replies[comment_id] = validate_comment_reply(reply)
+    if not saw_structured_payload:
+        raise CommentReplyFormatError("ChatGPT không trả về danh sách JSON câu trả lời.")
     if not replies:
-        raise YouTubeCommentsError("ChatGPT không trả về câu trả lời hợp lệ cho bình luận.")
-    missing = expected_ids - replies.keys()
+        raise CommentReplyFormatError("ChatGPT không trả về câu trả lời hợp lệ cho bình luận.")
+    missing = normalized_expected_ids - replies.keys()
     if missing:
         logger.warning(
-            "ChatGPT trả lời %d/%d bình luận (thiếu: %s)",
+            "ChatGPT trả lời %d/%d bình luận (thiếu %d)",
             len(replies),
-            len(expected_ids),
-            list(missing),
+            len(normalized_expected_ids),
+            len(missing),
         )
     return replies

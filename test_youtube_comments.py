@@ -4,7 +4,7 @@ import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from nexus_engine.services import database
 from nexus_engine.services import chatgpt_worker
@@ -459,6 +459,44 @@ class YouTubeCommentDatabaseTests(unittest.TestCase):
 
 
 class YouTubeCommentHelperTests(unittest.TestCase):
+    def _run_mocked_comment_generation(
+        self,
+        send_responses,
+        backend_response="",
+        comments=None,
+    ):
+        comments = comments or [
+            {"comment_id": "comment-1", "text": "Một bình luận phù hợp"}
+        ]
+        with tempfile.TemporaryDirectory() as profile_directory:
+            page = MagicMock()
+            context = MagicMock()
+            context.pages = [page]
+            playwright_context = MagicMock()
+            playwright_context.__enter__.return_value = MagicMock()
+            send = MagicMock(side_effect=send_responses)
+            with (
+                patch.object(chatgpt_worker, "gpt_profile_dir", return_value=Path(profile_directory)),
+                patch.object(chatgpt_worker, "sync_playwright", return_value=playwright_context),
+                patch.object(chatgpt_worker, "launch_chatgpt_context", return_value=context),
+                patch.object(chatgpt_worker, "check_chatgpt_page_attention"),
+                patch.object(chatgpt_worker, "ensure_expected_conversation_page"),
+                patch.object(chatgpt_worker, "send_prompt", send),
+                patch.object(
+                    chatgpt_worker,
+                    "recover_assistant_response_from_backend",
+                    return_value=backend_response,
+                ) as recover,
+            ):
+                try:
+                    result = chatgpt_worker.generate_comment_replies(
+                        "https://chatgpt.com/c/12345678-1234-1234-1234-123456789abc",
+                        comments,
+                    )
+                except Exception as exc:
+                    return None, send, recover, exc
+        return result, send, recover, None
+
     def test_comment_prompt_accepts_question_mark_without_following_space(self):
         prompt = youtube_comments.build_comment_reply_prompt(
             [
@@ -515,6 +553,118 @@ class YouTubeCommentHelperTests(unittest.TestCase):
             '[{"comment_id":"a","reply":"OK"}]', {"a", "b"}
         )
         self.assertEqual(parsed, {"a": "OK"})
+
+    def test_reply_parser_accepts_embedded_wrapper_and_skips_unrelated_brackets(self):
+        parsed = youtube_comments.parse_comment_reply_response(
+            'Ghi chú [không phải JSON]. Kết quả: '
+            '{"replies":[{"comment_id":"a","reply":"Đã rõ bạn nhé"}]}',
+            {"a"},
+        )
+
+        self.assertEqual(parsed, {"a": "Đã rõ bạn nhé"})
+
+    def test_reply_parser_ignores_unknown_comment_ids(self):
+        parsed = youtube_comments.parse_comment_reply_response(
+            '[{"comment_id":"unknown","reply":"Không dùng"},'
+            '{"comment_id":"a","reply":"Cảm ơn bạn"}]',
+            {"a"},
+        )
+
+        self.assertEqual(parsed, {"a": "Cảm ơn bạn"})
+
+    def test_reply_parser_accepts_single_dict_payload(self):
+        parsed = youtube_comments.parse_comment_reply_response(
+            '{"comment_id": "a", "reply": "Cảm ơn bạn nhiều"}',
+            {"a"},
+        )
+        self.assertEqual(parsed, {"a": "Cảm ơn bạn nhiều"})
+
+    def test_reply_parser_accepts_wrapped_comments_list(self):
+        parsed = youtube_comments.parse_comment_reply_response(
+            '{"comments": [{"comment_id": "a", "reply": "Cảm ơn bạn nhiều"}]}',
+            {"a"},
+        )
+        self.assertEqual(parsed, {"a": "Cảm ơn bạn nhiều"})
+
+    def test_reply_parser_accepts_dict_mapping(self):
+        parsed = youtube_comments.parse_comment_reply_response(
+            '{"a": "Câu trả lời A", "b": "Câu trả lời B"}',
+            {"a", "b"},
+        )
+        self.assertEqual(parsed, {"a": "Câu trả lời A", "b": "Câu trả lời B"})
+
+    def test_reply_parser_infers_single_comment_id_from_reply(self):
+        parsed = youtube_comments.parse_comment_reply_response(
+            '{"reply": "Cảm ơn bạn đã lắng nghe!"}',
+            {"single-comment-id"},
+        )
+        self.assertEqual(parsed, {"single-comment-id": "Cảm ơn bạn đã lắng nghe!"})
+
+    def test_reply_parser_rejects_broken_json(self):
+        with self.assertRaises(youtube_comments.CommentReplyFormatError):
+            youtube_comments.parse_comment_reply_response(
+                '[{"comment_id":"a","reply":"Thiếu dấu đóng"}',
+                {"a"},
+            )
+
+    def test_reply_parser_rejects_text_without_a_usable_payload(self):
+        with self.assertRaises(youtube_comments.CommentReplyFormatError):
+            youtube_comments.parse_comment_reply_response("Tôi sẽ trả lời sau.", {"a"})
+
+    def test_comment_generation_uses_backend_response_before_repair(self):
+        result, send, recover, error = self._run_mocked_comment_generation(
+            ["Phản hồi DOM không có JSON"],
+            '[{"comment_id":"comment-1","reply":"Cảm ơn bạn đã chia sẻ."}]',
+        )
+
+        self.assertIsNone(error)
+        self.assertEqual(result, {"comment-1": "Cảm ơn bạn đã chia sẻ."})
+        self.assertEqual(send.call_count, 1)
+        recover.assert_called_once()
+
+    def test_comment_generation_sends_exactly_one_repair_prompt(self):
+        result, send, _, error = self._run_mocked_comment_generation(
+            [
+                "Phản hồi đầu không có JSON",
+                '[{"comment_id":"comment-1","reply":"Mình rất đồng cảm với bạn."}]',
+            ]
+        )
+
+        self.assertIsNone(error)
+        self.assertEqual(result, {"comment-1": "Mình rất đồng cảm với bạn."})
+        self.assertEqual(send.call_count, 2)
+        self.assertIn("comment-1", send.call_args_list[1].args[1])
+
+    def test_comment_generation_repairs_only_missing_comment_ids(self):
+        result, send, _, error = self._run_mocked_comment_generation(
+            [
+                '[{"comment_id":"comment-a","reply":"Cảm ơn bạn A."}]',
+                '[{"comment_id":"comment-b","reply":"Cảm ơn bạn B."}]',
+            ],
+            comments=[
+                {"comment_id": "comment-a", "text": "Bình luận A"},
+                {"comment_id": "comment-b", "text": "Bình luận B"},
+            ],
+        )
+
+        self.assertIsNone(error)
+        self.assertEqual(
+            result,
+            {"comment-a": "Cảm ơn bạn A.", "comment-b": "Cảm ơn bạn B."},
+        )
+        self.assertEqual(send.call_count, 2)
+        repair_prompt = send.call_args_list[1].args[1]
+        self.assertIn("comment-b", repair_prompt)
+        self.assertNotIn("comment-a", repair_prompt)
+
+    def test_comment_generation_stops_after_one_invalid_repair(self):
+        result, send, _, error = self._run_mocked_comment_generation(
+            ["Phản hồi đầu không có JSON", "Repair vẫn không có JSON"]
+        )
+
+        self.assertIsNone(result)
+        self.assertIsInstance(error, youtube_comments.CommentReplyFormatError)
+        self.assertEqual(send.call_count, 2)
 
     def test_auto_reply_priority_skips_noise_and_prioritizes_questions(self):
         question = youtube_comments.assess_auto_reply_priority(
@@ -716,6 +866,46 @@ class YouTubeCommentJobTests(unittest.TestCase):
         self.assertEqual(
             generate.call_args.args[0],
             "https://chatgpt.com/c/12345678-1234-1234-1234-123456789abc",
+        )
+
+    def test_permanent_oauth_failure_marks_channel_and_future_calls_fail_fast(self):
+        with patch.object(
+            youtube_comments,
+            "access_token_for_channel",
+            side_effect=youtube_comments.YouTubeReconnectRequiredError("invalid_grant"),
+        ):
+            with self.assertRaises(youtube_comments.YouTubeReconnectRequiredError):
+                main._get_youtube_access_token(self.channel["id"])
+
+        stored = database.get_youtube_channel(self.channel["id"], include_tokens=True)
+        self.assertEqual(stored["status"], "reconnect_required")
+        self.assertEqual(stored["access_token_encrypted"], "encrypted-access")
+        self.assertEqual(stored["refresh_token_encrypted"], "encrypted-refresh")
+
+        with patch.object(youtube_comments, "access_token_for_channel") as refresh:
+            with self.assertRaises(youtube_comments.YouTubeReconnectRequiredError):
+                main._get_youtube_access_token(self.channel["id"])
+        refresh.assert_not_called()
+
+    def test_manual_comment_apis_return_409_for_reconnect_required_channel(self):
+        database.update_youtube_channel(self.channel["id"], status="reconnect_required")
+        request = main.CommentIdsRequest(comment_ids=["comment-1"])
+
+        for action in (
+            lambda: main.sync_youtube_comments(self.channel["id"]),
+            lambda: main.draft_youtube_comment_replies(request),
+            lambda: main.publish_youtube_comment_replies(request),
+        ):
+            with self.assertRaises(main.HTTPException) as raised:
+                action()
+            self.assertEqual(raised.exception.status_code, 409)
+            self.assertIn("Kênh & GPM", str(raised.exception.detail))
+
+        self.assertFalse(
+            any(
+                job["job_type"] in {"comment_sync", "comment_draft", "comment_publish"}
+                for job in database.list_system_jobs(limit=50)
+            )
         )
 
     def test_missing_chat_url_is_blocked_without_creating_a_new_chat(self):
@@ -1402,6 +1592,33 @@ class YouTubeOAuthIsolationTests(unittest.TestCase):
         self.assertEqual(refresh.call_args.kwargs["config"]["client_id"], "client-a")
         self.assertEqual(persisted[0][3], "client-a")
 
+    def test_invalid_grant_requires_channel_reconnect(self):
+        channel = {
+            "id": 7,
+            "oauth_client_id": "client-a",
+            "access_token_encrypted": "expired-access",
+            "refresh_token_encrypted": "refresh-token",
+            "token_expiry": "2000-01-01T00:00:00+00:00",
+        }
+        with (
+            patch.object(youtube_comments, "decrypt_secret", side_effect=lambda value: value),
+            patch.object(
+                youtube_comments,
+                "load_oauth_config",
+                return_value={"client_id": "client-a", "client_secret": "secret-a"},
+            ),
+            patch.object(
+                youtube_comments,
+                "refresh_access_token",
+                side_effect=youtube_comments.OAuthTokenRefreshError("invalid_grant"),
+            ),
+        ):
+            with self.assertRaises(youtube_comments.YouTubeReconnectRequiredError) as raised:
+                youtube_comments.access_token_for_channel(channel, lambda *values: None)
+
+        self.assertEqual(raised.exception.reason, "invalid_grant")
+        self.assertIn("kết nối lại", str(raised.exception).lower())
+
     def test_legacy_channel_discovers_and_persists_matching_client(self):
         channel = {
             "id": 8,
@@ -1491,6 +1708,29 @@ class YouTubeOAuthDatabaseBindingTests(unittest.TestCase):
         stored = database.get_youtube_channel(channel["id"], include_tokens=True)
         self.assertEqual(stored["refresh_token_encrypted"], "refresh-a")
         self.assertEqual(stored["oauth_client_id"], "client-a")
+
+    def test_successful_reconnect_restores_connected_status(self):
+        channel = database.save_youtube_channel(
+            channel_id="UC-reconnect",
+            title="Reconnect channel",
+            access_token_encrypted="access-old",
+            refresh_token_encrypted="refresh-old",
+            oauth_client_id="client-a",
+        )
+        database.update_youtube_channel(channel["id"], status="reconnect_required")
+
+        database.save_youtube_channel(
+            channel_id="UC-reconnect",
+            title="Reconnect channel",
+            access_token_encrypted="access-new",
+            refresh_token_encrypted="refresh-new",
+            oauth_client_id="client-a",
+        )
+
+        stored = database.get_youtube_channel(channel["id"], include_tokens=True)
+        self.assertEqual(stored["status"], "connected")
+        self.assertEqual(stored["access_token_encrypted"], "access-new")
+        self.assertEqual(stored["refresh_token_encrypted"], "refresh-new")
 
 
 class YouTubeOAuthStateTests(unittest.TestCase):

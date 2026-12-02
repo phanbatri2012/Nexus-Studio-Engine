@@ -21,6 +21,7 @@ from playwright.sync_api import sync_playwright
 
 from nexus_engine.paths import THUMBNAILS_DIR, gpt_profile_dir
 from nexus_engine.services import (
+    chatgpt_browser_service,
     chatgpt_runtime,
     database as db,
     security_logging,
@@ -58,6 +59,7 @@ MAX_FRAME_SAMPLES = 36
 MAX_REFERENCE_FRAMES = 12
 MAX_FRAME_DECODE_STEPS = 120
 MAX_CHATGPT_RECOVERIES = 5
+MAX_BROWSER_RECYCLES_PER_RUN = 1
 CHATGPT_RETRY_DELAYS_SECONDS = (20, 40, 80, 160, 300)
 NAVIGATION_ATTEMPTS = 3
 NAVIGATION_BACKOFF_SECONDS = (0.5, 1.0)
@@ -80,8 +82,17 @@ class FullMovieThumbnailCanceled(FullMovieThumbnailError):
 
 
 class FullMovieThumbnailRetryLater(FullMovieThumbnailError):
-    def __init__(self, message: str, *, delay_seconds: float = 20.0):
+    def __init__(
+        self,
+        message: str,
+        *,
+        delay_seconds: float = 20.0,
+        reason: str = "transient",
+        recycle_browser: bool = False,
+    ):
         self.delay_seconds = max(1.0, min(float(delay_seconds), 300.0))
+        self.reason = str(reason or "transient")
+        self.recycle_browser = bool(recycle_browser)
         super().__init__(message)
 
 
@@ -644,7 +655,7 @@ def _open_chatgpt_page(context):
             page = context.new_page()
             page.goto(
                 DEFAULT_CHATGPT_BOOTSTRAP_URL,
-                wait_until="domcontentloaded",
+                wait_until="commit",
                 timeout=CHATGPT_NAVIGATION_TIMEOUT_MS,
             )
             check_chatgpt_page_attention(page)
@@ -663,6 +674,8 @@ def _open_chatgpt_page(context):
     raise FullMovieThumbnailRetryLater(
         "ChatGPT chưa sẵn sàng; job thumbnail sẽ tự thử lại.",
         delay_seconds=20,
+        reason="browser_navigation",
+        recycle_browser=True,
     ) from last_error
 
 
@@ -687,6 +700,7 @@ def _send_json_prompt(page, prompt: str, reference_files: list[str], validator) 
             raise FullMovieThumbnailRetryLater(
                 "Kết nối ChatGPT gián đoạn trước khi gửi; job sẽ tự thử lại.",
                 delay_seconds=20,
+                reason="pre_send_disconnect",
             ) from exc
         raise
     try:
@@ -1026,7 +1040,9 @@ def _generate_with_chatgpt(
 ) -> tuple[dict, list[dict]]:
     if not chatgpt_runtime.try_start_operation("full_movie_thumbnail"):
         raise FullMovieThumbnailRetryLater(
-            "ChatGPT đang bận; job thumbnail sẽ thử lại.", delay_seconds=20
+            "ChatGPT đang bận; job thumbnail sẽ thử lại.",
+            delay_seconds=20,
+            reason="chatgpt_busy",
         )
     page = None
     try:
@@ -1224,7 +1240,65 @@ def handle_error(job: dict, exc: Exception) -> None:
         JOB_TYPE, exc, "Tạo thumbnail phim thất bại."
     )
     if isinstance(exc, FullMovieThumbnailRetryLater):
-        recovery_count = int((db.get_system_job(job_id) or {}).get("recovery_count") or 0)
+        current_job = db.get_system_job(job_id) or {}
+        recovery_count = int(current_job.get("recovery_count") or 0)
+        current_result = dict(current_job.get("result") or {})
+        current_result.pop("attention_required", None)
+        current_result.pop("details", None)
+        browser_recycled = False
+        if exc.recycle_browser:
+            browser_recovery = dict(current_result.get("browser_recovery") or {})
+            recycle_count = int(browser_recovery.get("recycle_count") or 0)
+            if recycle_count < MAX_BROWSER_RECYCLES_PER_RUN:
+                try:
+                    restart_status = chatgpt_browser_service.restart_browser_service()
+                except Exception as restart_exc:
+                    restart_error_id = security_logging.report_exception(
+                        f"{JOB_TYPE}_browser_restart",
+                        restart_exc,
+                    )
+                    restart_status = {
+                        "connected": False,
+                        "message": (
+                            "Tự khởi động lại trình duyệt thất bại. "
+                            f"Mã lỗi: {restart_error_id}."
+                        ),
+                    }
+                if not restart_status.get("connected"):
+                    current_result.update(
+                        {
+                            "attention_required": "chatgpt_browser_unavailable",
+                            "details": {
+                                "reason": exc.reason,
+                                "browser_message": security_logging.redact_sensitive(
+                                    restart_status.get("message") or ""
+                                ),
+                            },
+                        }
+                    )
+                    db.update_system_job(
+                        job_id,
+                        status="paused",
+                        progress=(
+                            "Không thể tự khởi động lại trình duyệt ChatGPT; "
+                            "checkpoint thumbnail đã được giữ"
+                        ),
+                        result_json=current_result,
+                        error=safe_error,
+                        next_retry_at="",
+                        cancel_requested=0,
+                        finished_at="",
+                    )
+                    return
+                browser_recovery.update(
+                    {
+                        "recycle_count": recycle_count + 1,
+                        "reason": exc.reason,
+                        "recycled_at": db.utc_now(),
+                    }
+                )
+                current_result["browser_recovery"] = browser_recovery
+                browser_recycled = True
         if recovery_count < MAX_CHATGPT_RECOVERIES:
             delay = CHATGPT_RETRY_DELAYS_SECONDS[min(recovery_count, len(CHATGPT_RETRY_DELAYS_SECONDS) - 1)]
             db.schedule_system_job_recovery(
@@ -1232,14 +1306,35 @@ def handle_error(job: dict, exc: Exception) -> None:
                 resume_from_step=str(job.get("resume_from_step") or "concepts"),
                 delay_seconds=max(delay, exc.delay_seconds),
                 error=safe_error,
-                progress=str(exc),
+                result_json=current_result,
+                progress=(
+                    "Đã tự khởi động lại trình duyệt ChatGPT; job thumbnail sẽ thử lại"
+                    if browser_recycled
+                    else str(exc)
+                ),
             )
             return
+        is_busy = exc.reason == "chatgpt_busy"
+        current_result.update(
+            {
+                "attention_required": (
+                    "chatgpt_busy" if is_busy else "chatgpt_browser_unavailable"
+                ),
+                "details": {"reason": exc.reason},
+            }
+        )
         db.update_system_job(
             job_id,
             status="paused",
-            progress="ChatGPT vẫn bận sau 5 lần thử; bấm Tiếp tục khi sẵn sàng",
-            result_json={"attention_required": "chatgpt_busy"},
+            progress=(
+                "ChatGPT vẫn bận sau 5 lần thử; bấm Tiếp tục khi sẵn sàng"
+                if is_busy
+                else (
+                    "Trình duyệt ChatGPT chưa sẵn sàng sau 5 lần thử; "
+                    "checkpoint đã được giữ"
+                )
+            ),
+            result_json=current_result,
             error=safe_error,
             next_retry_at="",
             cancel_requested=0,

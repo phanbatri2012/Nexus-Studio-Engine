@@ -565,6 +565,34 @@ def test_cleanup_database_probe_ignores_stale_secondary_state(
     assert not any(item["type"] == "fb_crosspost" for item in blockers)
 
 
+def test_cleanup_database_probe_ignores_passive_fb_crosspost_verifying(
+    cleaner_env,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    cleaner, data_dir, _ = cleaner_env
+    now = datetime.datetime.now(UTC).isoformat()
+    conn = sqlite3.connect(data_dir / "database.db")
+    conn.execute(
+        "INSERT INTO fb_crossposter_queue(id, status, updated_at) VALUES (1, 'verifying', ?)",
+        (now,),
+    )
+    conn.execute(
+        "INSERT INTO fb_crossposter_queue(id, status, updated_at) VALUES (2, 'uploading', ?)",
+        (now,),
+    )
+    conn.commit()
+    conn.close()
+    monkeypatch.setattr(maintenance_guard.db, "DB_PATH", cleaner.db_path)
+
+    blockers, errors = maintenance_guard._list_cleanup_database_blockers()
+
+    assert errors == []
+    fb_blockers = [item for item in blockers if item["type"] == "fb_crosspost"]
+    assert len(fb_blockers) == 1
+    assert fb_blockers[0]["id"] == "2"
+    assert fb_blockers[0]["status"] == "uploading"
+
+
 def test_open_project_gpm_profile_is_a_cleanup_blocker(
     cleaner_env,
     monkeypatch: pytest.MonkeyPatch,

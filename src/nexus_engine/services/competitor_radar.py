@@ -14,7 +14,7 @@ import xml.etree.ElementTree as ET
 from typing import Any, Iterable
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from nexus_engine.services import channel_scanner_service
+from nexus_engine.services import channel_scanner_service, human_behavior as hb
 from nexus_engine.services.proxy_utils import create_proxy_opener, parse_proxy_url
 
 
@@ -22,7 +22,7 @@ BASELINE_VIDEO_COUNT = 15
 PREDICTED_WINDOW_MINUTES = 60
 PREDICTED_SCAN_SECONDS = 2 * 60
 COLD_START_SCAN_SECONDS = 5 * 60
-OFF_WINDOW_SCAN_SECONDS = 20 * 60
+OFF_WINDOW_SCAN_SECONDS = 60 * 60
 MAX_FEED_BYTES = 2 * 1024 * 1024
 MAX_CHANNEL_PAGE_BYTES = 4 * 1024 * 1024
 MAX_VIDEO_PAGE_BYTES = 2 * 1024 * 1024

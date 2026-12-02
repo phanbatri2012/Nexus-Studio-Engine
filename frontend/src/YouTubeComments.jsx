@@ -129,6 +129,26 @@ export default function YouTubeComments({ onOpenVideo, refreshKey }) {
     setCounts(data?.counts || {})
   }, [channelFilter, videoFilter, statusFilter, debouncedSearch])
 
+  const reconnectRequiredChannels = useMemo(
+    () => channels.filter(channel => channel.status === 'reconnect_required'),
+    [channels]
+  )
+  const reconnectRequiredChannelIds = useMemo(
+    () => new Set(reconnectRequiredChannels.map(channel => String(channel.id))),
+    [reconnectRequiredChannels]
+  )
+  const syncableChannels = useMemo(
+    () => channels.filter(channel => channel.status !== 'reconnect_required'),
+    [channels]
+  )
+  const isCommentChannelReconnectRequired = useCallback(
+    comment => reconnectRequiredChannelIds.has(String(comment.youtube_channel_id)),
+    [reconnectRequiredChannelIds]
+  )
+  const selectedFilterNeedsReconnect = (
+    channelFilter !== 'all' && reconnectRequiredChannelIds.has(String(channelFilter))
+  )
+
   const refreshLegacyVideoInventory = useCallback(async () => {
     const response = await fetch(`${API_BASE}/api/youtube-comments/import-preview`, {
       method: 'POST',
@@ -173,11 +193,12 @@ export default function YouTubeComments({ onOpenVideo, refreshKey }) {
     const selectableVisibleIds = new Set(
       comments.filter(comment => (
         !isReplied(comment) &&
+        !isCommentChannelReconnectRequired(comment) &&
         !['drafting', 'scheduled', 'publishing', 'reconcile_required'].includes(comment.status)
       )).map(comment => comment.comment_id)
     )
     setSelectedIds(previous => previous.filter(commentId => selectableVisibleIds.has(commentId)))
-  }, [comments])
+  }, [comments, isCommentChannelReconnectRequired])
 
   const selectedSet = useMemo(() => new Set(selectedIds), [selectedIds])
   const linkedVideoIds = useMemo(
@@ -246,6 +267,7 @@ export default function YouTubeComments({ onOpenVideo, refreshKey }) {
   )
   const selectableComments = comments.filter(comment => (
     !isReplied(comment) &&
+    !isCommentChannelReconnectRequired(comment) &&
     !['drafting', 'scheduled', 'publishing', 'reconcile_required'].includes(comment.status)
   ))
 
@@ -320,12 +342,17 @@ export default function YouTubeComments({ onOpenVideo, refreshKey }) {
   const syncAll = async () => {
     setBusy(true)
     try {
-      for (const channel of channels) {
+      for (const channel of syncableChannels) {
         const response = await fetch(`${API_BASE}/api/youtube-comments/sync/${channel.id}`, { method: 'POST' })
         const data = await response.json().catch(() => null)
         if (!response.ok) throw new Error(extractErrorMessage(data, `HTTP ${response.status}`))
       }
-      setMessage(`✅ Đã đưa ${channels.length} kênh vào hàng đợi đồng bộ.`)
+      const blockedCount = reconnectRequiredChannels.length
+      setMessage(
+        syncableChannels.length
+          ? `✅ Đã đưa ${syncableChannels.length} kênh vào hàng đợi đồng bộ.${blockedCount ? ` Bỏ qua ${blockedCount} kênh cần kết nối lại OAuth.` : ''}`
+          : '⚠️ Tất cả kênh đang cần kết nối lại OAuth trong Kênh & GPM.'
+      )
     } catch (error) {
       setMessage(`❌ ${error.message}`)
     } finally {
@@ -785,11 +812,17 @@ export default function YouTubeComments({ onOpenVideo, refreshKey }) {
         </select>
         <input type="search" value={search} onChange={event => setSearch(event.target.value)} placeholder="Tìm bình luận, người xem, video hoặc link đã đăng..." style={{ flex: 1, minWidth: 260 }} />
         {channelFilter === 'all' ? (
-          <button className="btn-secondary" disabled={busy || !channels.length} onClick={syncAll}>↻ Đồng bộ tất cả</button>
+          <button className="btn-secondary" disabled={busy || !syncableChannels.length} onClick={syncAll}>↻ Đồng bộ tất cả</button>
         ) : (
-          <button className="btn-secondary" disabled={busy} onClick={() => sync(channelFilter)}>↻ Đồng bộ kênh</button>
+          <button className="btn-secondary" disabled={busy || selectedFilterNeedsReconnect} onClick={() => sync(channelFilter)}>↻ Đồng bộ kênh</button>
         )}
       </div>
+
+      {reconnectRequiredChannels.length > 0 && (
+        <div role="alert" style={{ color: '#ffb74d', background: '#2b1d0b', border: '1px solid #8a5a16', borderRadius: 8, padding: 12, marginBottom: 16 }}>
+          ⚠️ Quyền YouTube của <strong>{reconnectRequiredChannels.map(channel => channel.title).join(', ')}</strong> cần được cấp lại. Hãy vào <strong>Kênh & GPM</strong> và chọn <strong>Kết nối lại đúng kênh này</strong>. Đồng bộ, soạn tự động và đăng đang tạm khóa; bạn vẫn có thể nhập và lưu bản nháp thủ công.
+        </div>
+      )}
 
       <div style={{ display: 'flex', gap: 10, marginBottom: 16, flexWrap: 'wrap' }}>
         <label style={{ color: '#aaa' }}>
@@ -809,7 +842,7 @@ export default function YouTubeComments({ onOpenVideo, refreshKey }) {
       ) : comments.map(comment => (
         <div key={comment.comment_id} className="result-panel" style={{ padding: 18, marginBottom: 12 }}>
           <div style={{ display: 'flex', gap: 12, alignItems: 'flex-start' }}>
-            <input type="checkbox" checked={selectedSet.has(comment.comment_id)} disabled={isReplied(comment) || ['drafting', 'scheduled', 'publishing', 'reconcile_required'].includes(comment.status)} onChange={() => toggleSelected(comment.comment_id)} />
+            <input type="checkbox" checked={selectedSet.has(comment.comment_id)} disabled={isReplied(comment) || isCommentChannelReconnectRequired(comment) || ['drafting', 'scheduled', 'publishing', 'reconcile_required'].includes(comment.status)} onChange={() => toggleSelected(comment.comment_id)} />
             {comment.author_avatar_url && <img src={comment.author_avatar_url} alt="" style={{ width: 38, height: 38, borderRadius: '50%' }} />}
             <div style={{ flex: 1, minWidth: 0 }}>
               <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
@@ -830,7 +863,7 @@ export default function YouTubeComments({ onOpenVideo, refreshKey }) {
               )}
               {comment.auto_reply_reason && (
                 <div className="help-text" style={{ marginTop: 7 }}>
-                  Tự động: {comment.auto_reply_reason}
+                  {comment.status === 'error' ? 'Phân loại tự động trước đó' : 'Tự động'}: {comment.auto_reply_reason}
                 </div>
               )}
               {!comment.chat_url && <div style={{ color: '#ff6b6b', marginTop: 8 }}>Thiếu Chat Gốc — hệ thống sẽ không tạo chat mới thay thế.</div>}

@@ -228,16 +228,30 @@ def _launch_environment(root: Path) -> dict[str, str]:
     existing_python_path = str(environment.get("PYTHONPATH") or "").strip()
     if existing_python_path:
         python_path_parts.append(existing_python_path)
+
+    precision = str(
+        os.environ.get("NEXUS_VIENEU_PRECISION")
+        or _runtime_settings().get("precision")
+        or "int8"
+    ).strip().lower()
+    if precision not in {"fp32", "int8"}:
+        precision = "int8"
+
+    int8_dir = root / "models" / "vieneu-v3-turbo" / "onnx_int8"
+    if precision == "int8" and not int8_dir.is_dir():
+        precision = "fp32"
+
+    onnx_subfolder = "onnx_int8" if precision == "int8" else "onnx_update"
+    onnx_dir = root / "models" / "vieneu-v3-turbo" / onnx_subfolder
+
     environment.update(
         {
             "VIENEU_ROOT": str(root),
             "VIENEU_BACKEND": "onnx",
             "VIENEU_DEVICE": "cpu",
-            "VIENEU_PRECISION": "fp32",
+            "VIENEU_PRECISION": precision,
             "VIENEU_BACKBONE_DIR": str(root / "models" / "vieneu-v3-turbo"),
-            "VIENEU_ONNX_DIR": str(
-                root / "models" / "vieneu-v3-turbo" / "onnx_update"
-            ),
+            "VIENEU_ONNX_DIR": str(onnx_dir),
             "VIENEU_CODEC_DIR": str(root / "models" / "moss-audio-tokenizer"),
             "VIENEU_HOME": str(root / "voices"),
             "HF_HOME": str(root / "cache"),

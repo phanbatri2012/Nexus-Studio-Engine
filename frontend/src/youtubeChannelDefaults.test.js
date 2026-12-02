@@ -136,3 +136,15 @@ test('channel hub exposes option for no OAuth client and disables reconnect', ()
   assert.match(channelManagerSource, /oauth_client_id: channel\.oauth_client_choice/)
   assert.match(channelSettingsSource, /oauth_client_id: channel\.oauth_client_choice/)
 })
+
+test('channel management surfaces reconnect-required OAuth state', () => {
+  const channelManagerSource = readFileSync(
+    new URL('./ChannelManager.jsx', import.meta.url),
+    'utf8'
+  )
+  for (const source of [channelManagerSource, channelSettingsSource]) {
+    assert.match(source, /channel\.status === 'reconnect_required'/)
+    assert.match(source, /Quyền YouTube của kênh đã hết hiệu lực/)
+    assert.match(source, /Kết nối lại đúng kênh này/)
+  }
+})

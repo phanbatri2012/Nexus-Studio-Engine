@@ -31,6 +31,8 @@ test('wires the persistent Job Center and keeps video submission queueable', asy
   assert.match(jobCenterSource, /Tìm theo tiêu đề, link YouTube, mã video hoặc mã job/)
   assert.match(jobCenterSource, /runAction\(job, ['"]retry['"]\)/)
   assert.match(jobCenterSource, /retry_wait: \{ label: ['"]Chờ tự phục hồi['"]/)
+  assert.match(jobCenterSource, /Number\(job\.recovery_limit\) > 0/)
+  assert.doesNotMatch(jobCenterSource, /recovery_limit \|\| 3/)
   assert.match(jobCenterSource, /job\.notification\.resume_step_label/)
   assert.doesNotMatch(jobCenterSource, /Tiếp tục từ \$\{job\.resume_from_step\}/)
   assert.match(jobCenterSource, /job\.notification\.retry_at/)

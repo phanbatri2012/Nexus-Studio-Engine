@@ -38,15 +38,15 @@ class ProductionCoordinator:
         self._current_job_id = ""
 
     def start(self) -> None:
-        for job_type in self._job_types:
-            try:
-                db.recover_interrupted_system_jobs(job_type)
-            except Exception as rec_exc:
-                logger.warning("Failed to recover interrupted jobs for %s: %s", job_type, rec_exc)
         with self._state_lock:
             if self._thread is not None and self._thread.is_alive():
                 self._wake_event.set()
                 return
+            for job_type in self._job_types:
+                try:
+                    db.recover_interrupted_system_jobs(job_type)
+                except Exception as rec_exc:
+                    logger.warning("Failed to recover interrupted jobs for %s: %s", job_type, rec_exc)
             self._stop_event.clear()
             self._ready_event.clear()
             self._thread = threading.Thread(

@@ -419,3 +419,201 @@ async def test_cdp_disconnect_keeps_checkpoint_and_enters_bounded_backoff(tmp_pa
     assert metadata["reason_code"] == "flow_cdp_disconnected"
     assert metadata["flow_submission_intent"]["request_key"]
     assert DisconnectedWorker.generate_scene.await_count == 1
+
+
+def test_seconds_since_calculates_correct_elapsed_time():
+    import datetime as dt
+    now = dt.datetime.now(dt.timezone.utc)
+    ten_secs_ago = (now - dt.timedelta(seconds=10)).isoformat()
+    assert 9.0 <= video_production._seconds_since(ten_secs_ago) <= 12.0
+    future = (now + dt.timedelta(seconds=10)).isoformat()
+    assert video_production._seconds_since(future) == 0.0
+    assert video_production._seconds_since(None) == 0.0
+    assert video_production._seconds_since('invalid_ts') == 0.0
+
+
+@pytest.mark.anyio
+async def test_rate_limit_error_skips_safe_prompt_and_enters_bounded_cooldown(tmp_path, monkeypatch):
+    from nexus_engine.services.google_flow_worker import FlowRateLimitError
+
+    class RateLimitedWorker:
+        generate_scene = AsyncMock(
+            side_effect=FlowRateLimitError(
+                "Google Flow yêu cầu gửi chậm lại (image): Bạn đang hỏi quá nhanh."
+            )
+        )
+
+    mock_db = MagicMock()
+    monkeypatch.setattr(video_production, "db", mock_db)
+    monkeypatch.setattr(video_production, "SCENES_DIR", tmp_path)
+    monkeypatch.setattr(video_production, "_cached_reference_hash", lambda *args: "ref")
+    monkeypatch.setattr(video_production, "_scene_hash", lambda *args: "hash-rl")
+    monkeypatch.setattr(video_production, "_flow_mock_enabled", lambda: False)
+
+    worker = RateLimitedWorker()
+    with pytest.raises(FlowImagePending) as excinfo:
+        await video_production._generate_scene_image_async(
+            video_id=516,
+            scene={"index": 152, "prompt": "scene", "action": "action"},
+            scene_count=165,
+            profile={},
+            settings={},
+            reference_path=None,
+            reference_id="",
+            progress=lambda *args: None,
+            cancel_check=lambda: None,
+            worker=worker,
+            artifact_snapshot={},
+        )
+
+    assert excinfo.value.reason_code == "flow_image_rate_limit_wait"
+    assert excinfo.value.retry_delay_seconds == video_production.FLOW_IMAGE_RATE_LIMIT_RETRY_DELAYS_SECONDS[0]
+    # Must NOT retry immediately with safe_prompt on rate limit
+    assert worker.generate_scene.await_count == 1
+    retry_call = [
+        call for call in mock_db.upsert_video_artifact.call_args_list
+        if call.kwargs.get("status") == "retry_wait"
+    ][-1]
+    meta = retry_call.kwargs["metadata"]
+    assert meta["rate_limit_retry_count"] == 1
+    assert meta["submission_count"] == 0
+    assert meta["flow_receipt"] is None
+    assert meta["flow_submission_intent"] is None
+
+    # Exhausted rate limit retries must fail closed with FlowImageNeedsAttention
+    exhausted_artifact = {
+        "content_hash": "hash-rl",
+        "status": "retry_wait",
+        "metadata": {
+            "rate_limit_retry_count": len(video_production.FLOW_IMAGE_RATE_LIMIT_RETRY_DELAYS_SECONDS),
+            "next_retry_at": "2000-01-01T00:00:00+00:00",
+            "submission_count": 0,
+        },
+    }
+    with pytest.raises(FlowImageNeedsAttention) as att_exc:
+        await video_production._generate_scene_image_async(
+            video_id=516,
+            scene={"index": 152, "prompt": "scene", "action": "action"},
+            scene_count=165,
+            profile={},
+            settings={},
+            reference_path=None,
+            reference_id="",
+            progress=lambda *args: None,
+            cancel_check=lambda: None,
+            worker=worker,
+            artifact_snapshot={"scene:152": exhausted_artifact},
+        )
+    assert att_exc.value.reason_code == "flow_rate_limit"
+
+
+@pytest.mark.anyio
+async def test_image_reconciliation_increments_poll_count(tmp_path, monkeypatch):
+    future = "2999-01-01T00:00:00+00:00"
+    artifact = {
+        "content_hash": "hash123",
+        "status": "queued",
+        "metadata": {
+            "submission_count": 2,
+            "submission_count_total": 2,
+            "generation_attempt": 2,
+            "reconciliation_poll_count": 3,
+            "flow_receipt": {
+                "request_key": "existing-request",
+                "deadline_at": future,
+                "submitted_at": "2026-01-01T00:00:00+00:00",
+            },
+        },
+    }
+
+    class PendingWorker:
+        generate_scene = AsyncMock(
+            side_effect=FlowImagePending(
+                "still pending",
+                reason_code="flow_image_pending",
+                receipt=artifact["metadata"]["flow_receipt"],
+            )
+        )
+
+    mock_db = MagicMock()
+    mock_db.utc_now.return_value = "2026-01-01T00:00:00+00:00"
+    monkeypatch.setattr(video_production, "db", mock_db)
+    monkeypatch.setattr(video_production, "SCENES_DIR", tmp_path)
+    monkeypatch.setattr(video_production, "_cached_reference_hash", lambda *args: "ref")
+    monkeypatch.setattr(video_production, "_scene_hash", lambda *args: "hash123")
+    monkeypatch.setattr(video_production, "_flow_mock_enabled", lambda: False)
+
+    with pytest.raises(FlowImagePending) as excinfo:
+        await video_production._generate_scene_image_async(
+            video_id=7,
+            scene={"index": 2, "prompt": "scene"},
+            scene_count=3,
+            profile={},
+            settings={},
+            reference_path=None,
+            reference_id="",
+            progress=lambda *args: None,
+            cancel_check=lambda: None,
+            worker=PendingWorker(),
+            artifact_snapshot={"scene:2": artifact},
+        )
+
+    assert excinfo.value.reconciliation_poll_count == 4
+    final_metadata = mock_db.upsert_video_artifact.call_args.kwargs["metadata"]
+    assert final_metadata["reconciliation_poll_count"] == 4
+
+
+def test_manual_retry_resets_exhausted_queued_scenes_alongside_failed(monkeypatch):
+    from nexus_engine import main
+
+    artifacts = {
+        "scene:152": {
+            "path": "scene_152.png",
+            "content_hash": "h152",
+            "status": "failed",
+            "mime_type": "image/png",
+            "metadata": {
+                "index": 152,
+                "terminal": True,
+                "manual_retry_epoch": 1,
+                "submission_count": 5,
+                "reason_code": "flow_max_attempts_exceeded",
+            },
+        },
+        "scene:153": {
+            "path": "scene_153.png",
+            "content_hash": "h153",
+            "status": "queued",
+            "mime_type": "image/png",
+            "metadata": {
+                "index": 153,
+                "terminal": False,
+                "manual_retry_epoch": 1,
+                "submission_count": 5,
+                "rate_limit_retry_count": 1,
+                "flow_receipt": {"request_key": "rk153"},
+                "reason_code": "flow_image_prompt_missing",
+            },
+        },
+        "scene:151": {
+            "path": "scene_151.png",
+            "content_hash": "h151",
+            "status": "completed",
+            "mime_type": "image/png",
+            "metadata": {"index": 151, "submission_count": 2},
+        },
+    }
+    mock_db = MagicMock()
+    mock_db.list_latest_video_artifacts.return_value = artifacts
+    monkeypatch.setattr(main, "db", mock_db)
+
+    reset_count = main._reset_flow_terminal_scenes_for_manual_retry(516)
+    assert reset_count == 2
+    reset_types = [call.kwargs["artifact_type"] for call in mock_db.upsert_video_artifact.call_args_list]
+    assert set(reset_types) == {"scene:152", "scene:153"}
+    for call in mock_db.upsert_video_artifact.call_args_list:
+        meta = call.kwargs["metadata"]
+        assert meta["submission_count"] == 0
+        assert meta["rate_limit_retry_count"] == 0
+        assert meta["manual_retry_epoch"] == 2
+        assert meta["flow_receipt"] is None

@@ -164,13 +164,17 @@ def _next_active_start(plan: dict[str, Any], now_utc: datetime.datetime) -> str:
             target_date = local_now.date() + datetime.timedelta(days=1)
         base_hour, base_minute = 7, 30
 
-    jitter_minutes = random.randint(5, 30)
+    jitter_minutes = random.randint(4, 42)
     target_dt = datetime.datetime.combine(
         target_date,
         datetime.time(hour=base_hour, minute=base_minute),
         tzinfo=timezone,
     ) + datetime.timedelta(minutes=jitter_minutes)
     return target_dt.astimezone(datetime.timezone.utc).replace(microsecond=0).isoformat()
+
+
+def _retry_delay_minutes() -> int:
+    return random.randint(max(15, RETRY_DELAY_MINUTES - 6), RETRY_DELAY_MINUTES + 12)
 
 
 def _defer_plan(plan_id: int, minutes: int, plan: dict[str, Any] | None = None) -> None:
@@ -277,7 +281,7 @@ async def _execute_claimed_job(job: dict[str, Any]) -> None:
                     next_run_at=_next_active_start(plan, _utc_now()),
                 )
             elif result.get("retryable_engagement"):
-                _defer_plan(plan_id, RETRY_DELAY_MINUTES, plan)
+                _defer_plan(plan_id, _retry_delay_minutes(), plan)
             elif result.get("success") and not result.get("skipped"):
                 persona = str(plan.get("schedule_persona") or PERSONA_CIRCADIAN_STANDARD)
                 timezone = _plan_timezone(plan)
@@ -285,7 +289,7 @@ async def _execute_claimed_job(job: dict[str, Any]) -> None:
                 interval_minutes = calculate_circadian_interval(persona, local_now.hour, local_now.minute)
                 _defer_plan(plan_id, interval_minutes, plan)
             else:
-                _defer_plan(plan_id, RETRY_DELAY_MINUTES, plan)
+                _defer_plan(plan_id, _retry_delay_minutes(), plan)
     except asyncio.CancelledError:
         db.update_system_job(
             job_id,
@@ -306,7 +310,7 @@ async def _execute_claimed_job(job: dict[str, Any]) -> None:
             finished_at=db.utc_now(),
         )
         if db.get_channel_trust_plan(plan_id):
-            _defer_plan(plan_id, RETRY_DELAY_MINUTES)
+            _defer_plan(plan_id, _retry_delay_minutes())
 
 
 async def _drain_job_queue() -> None:
@@ -422,7 +426,7 @@ async def _scheduler_loop() -> None:
                 "Lỗi trong Trust Builder scheduler: %s",
                 security_logging.redact_sensitive(exc),
             )
-        await asyncio.sleep(SCHEDULER_POLL_SECONDS)
+        await asyncio.sleep(random.uniform(SCHEDULER_POLL_SECONDS * 0.85, SCHEDULER_POLL_SECONDS * 1.25))
 
 
 def start_trust_builder_scheduler() -> None:

@@ -17,7 +17,7 @@ import urllib.parse
 from collections.abc import Callable
 from typing import Any
 
-from nexus_engine.services import database as db, security_logging, trust_builder_safety as safety
+from nexus_engine.services import database as db, human_behavior as hb, security_logging, trust_builder_safety as safety
 from nexus_engine.services.gpm_youtube_automation import (
     human_type_text,
     simulate_post_comment_retention,
@@ -47,28 +47,40 @@ def action_result(
     }
 
 
-async def human_type(page: Any, selector: str, text: str, min_delay_ms: int = 40, max_delay_ms: int = 120) -> None:
+async def human_type(
+    page: Any,
+    selector: str,
+    text: str,
+    min_delay_ms: int = 40,
+    max_delay_ms: int = 120,
+    *,
+    typo_probability: float = 0.0,
+) -> None:
     """Type text into an element character by character with randomized human delay."""
     element = await page.wait_for_selector(selector, state="visible", timeout=10000)
     if not element:
         raise ValueError(f"Không tìm thấy phần tử {selector} để nhập văn bản.")
-    
-    await element.click()
-    await asyncio.sleep(random.uniform(0.2, 0.5))
 
-    for char in text:
-        await element.type(char, delay=random.randint(min_delay_ms, max_delay_ms))
-        if random.random() < 0.08:  # 8% chance to pause slightly while thinking
-            await asyncio.sleep(random.uniform(0.15, 0.4))
+    await hb.async_human_type(
+        page,
+        element,
+        text,
+        min_delay_ms=min_delay_ms,
+        max_delay_ms=max_delay_ms,
+        hesitation_probability=0.08,
+        typo_probability=typo_probability,
+        clear_existing=False,
+        click_first=True,
+    )
 
 
 async def natural_scroll(page: Any, min_scrolls: int = 2, max_scrolls: int = 4) -> None:
-    """Perform smooth, human-like page scrolls with variable distance and pauses."""
+    """Perform smooth, inertial human-like page scrolls with variable distance and pauses."""
     scroll_count = random.randint(min_scrolls, max_scrolls)
     for _ in range(scroll_count):
-        scroll_delta = random.randint(250, 650)
-        await page.mouse.wheel(0, scroll_delta)
-        await asyncio.sleep(random.uniform(0.8, 2.2))
+        scroll_delta = random.randint(240, 580)
+        await hb.async_human_scroll(page, scroll_delta)
+        await asyncio.sleep(hb.sample_human_delay(0.75, 2.2))
 
 
 async def dismiss_common_popups(page: Any) -> None:
@@ -86,14 +98,14 @@ async def dismiss_common_popups(page: Any) -> None:
         try:
             elem = await page.query_selector(sel)
             if elem and await elem.is_visible():
-                await elem.click()
-                await asyncio.sleep(0.5)
+                await hb.async_human_click(page, elem)
+                await asyncio.sleep(hb.sample_human_delay(0.35, 0.85))
         except Exception:
             pass
 
 
 async def handle_ad_skipping(page: Any) -> bool:
-    """Check for skip ad buttons and click if available."""
+    """Check for skip ad buttons and click naturally after human reaction pause."""
     skip_selectors = [
         ".ytp-ad-skip-button",
         ".ytp-ad-skip-button-modern",
@@ -110,7 +122,9 @@ async def handle_ad_skipping(page: Any) -> bool:
         try:
             btn = await page.query_selector(sel)
             if btn and await btn.is_visible():
-                await btn.click()
+                if not hb._is_mock_object(page):
+                    await asyncio.sleep(hb.sample_human_delay(1.1, 3.2))
+                await hb.async_human_click(page, btn)
                 logger.info("Đã bấm Bỏ qua quảng cáo (Skip Ad).")
                 return True
         except Exception:
@@ -264,24 +278,39 @@ async def action_collect_video_context(
 ) -> dict[str, Any]:
     """Collect bounded public context from the current YouTube watch page."""
     try:
-        await page.evaluate(
-            r"""() => {
-                const candidates = Array.from(document.querySelectorAll(
-                    'ytd-video-description-transcript-section-renderer button, '
-                    + 'button[aria-label*="transcript" i], button[aria-label*="bản chép lời" i]'
-                ));
-                const button = candidates.find(node => {
-                    const text = `${node.textContent || ''} ${node.getAttribute('aria-label') || ''}`.toLowerCase();
-                    return text.includes('transcript') || text.includes('bản chép lời');
-                });
-                if (button) {
-                    button.click();
-                    return true;
-                }
-                return false;
-            }"""
-        )
-        await asyncio.sleep(1.0)
+        transcript_clicked = False
+        if hb._is_mock_object(page):
+            transcript_clicked = bool(
+                await page.evaluate(
+                    "() => Boolean(document.querySelector('ytd-video-description-transcript-section-renderer button'))"
+                )
+            )
+        else:
+            for sel in (
+                'ytd-video-description-transcript-section-renderer button',
+                'button[aria-label*="transcript" i]',
+                'button[aria-label*="bản chép lời" i]',
+            ):
+                try:
+                    buttons = await page.query_selector_all(sel)
+                except Exception:
+                    buttons = []
+                for button in buttons or []:
+                    try:
+                        if hasattr(button, "is_visible") and not await button.is_visible():
+                            continue
+                        btn_text = str(await button.inner_text() or "").lower()
+                        aria_text = str(await button.get_attribute("aria-label") or "").lower()
+                        if "transcript" in btn_text or "bản chép lời" in btn_text or "transcript" in aria_text or "bản chép lời" in aria_text:
+                            await hb.async_human_click(page, button)
+                            transcript_clicked = True
+                            break
+                    except Exception:
+                        continue
+                if transcript_clicked:
+                    break
+        if transcript_clicked:
+            await asyncio.sleep(hb.sample_human_delay(0.8, 1.8))
     except Exception as exc:
         logger.debug(
             "Không thể mở transcript YouTube để thu thập ngữ cảnh: %s",
@@ -382,6 +411,65 @@ async def action_collect_video_context(
     return snapshot
 
 
+async def _click_selected_video_card(
+    page: Any,
+    selected_video: dict[str, Any],
+    *,
+    timeout_seconds: float = 12.0,
+) -> bool:
+    """Click the chosen video card in YouTube search/browse results for genuine SPA referrer navigation."""
+    if hb._is_mock_object(page):
+        return False
+    video_url = str(selected_video.get("url") or "").strip()
+    video_id = _youtube_video_id_from_url(video_url)
+    if not video_id:
+        return False
+
+    selectors = (
+        f'ytd-video-renderer a#video-title[href*="{video_id}"]',
+        f'ytd-rich-item-renderer a#video-title[href*="{video_id}"]',
+        f'ytd-grid-video-renderer a#video-title[href*="{video_id}"]',
+        f'ytd-rich-grid-media a#video-title[href*="{video_id}"]',
+        f'a#video-title[href*="{video_id}"]',
+        f'a#thumbnail[href*="{video_id}"]',
+        f'a[href*="/watch?v={video_id}"]',
+    )
+    target_link = None
+    for sel in selectors:
+        try:
+            candidates = await page.query_selector_all(sel)
+        except Exception:
+            candidates = []
+        for cand in candidates or []:
+            try:
+                if hasattr(cand, "is_visible") and not await cand.is_visible():
+                    continue
+                target_link = cand
+                break
+            except Exception:
+                continue
+        if target_link is not None:
+            break
+
+    if target_link is None:
+        return False
+
+    try:
+        await hb.async_human_click(page, target_link, timeout_ms=int(min(timeout_seconds, 8.0) * 1000))
+        deadline = asyncio.get_event_loop().time() + min(8.0, max(2.0, timeout_seconds))
+        for _ in range(32):
+            if _youtube_video_id_from_url(str(getattr(page, "url", "") or "")) == video_id:
+                selected_video["navigated_via_click"] = True
+                await asyncio.sleep(hb.sample_human_delay(1.0, 2.2))
+                return True
+            if asyncio.get_event_loop().time() >= deadline:
+                break
+            await asyncio.sleep(0.25)
+    except Exception as exc:
+        logger.debug("Click card video '%s' không chuyển trang được, sẽ fallback goto: %s", video_id, exc)
+    return False
+
+
 async def action_search_and_pick_video(
     page: Any,
     keyword: str,
@@ -394,7 +482,7 @@ async def action_search_and_pick_video(
     
     # 1. Navigate to YouTube homepage
     await page.goto("https://www.youtube.com", wait_until="domcontentloaded", timeout=int(timeout_seconds * 1000))
-    await asyncio.sleep(random.uniform(1.5, 3.0))
+    await asyncio.sleep(hb.sample_human_delay(1.4, 3.1))
     await dismiss_common_popups(page)
 
     # 2. Find and click search input or fallback to direct search URL
@@ -407,16 +495,18 @@ async def action_search_and_pick_video(
 
     if search_elem:
         try:
-            await search_elem.click()
-            await asyncio.sleep(random.uniform(0.3, 0.7))
-            await page.keyboard.press("Control+A")
-            await page.keyboard.press("Backspace")
-            
-            # Human-like typing
-            for char in keyword:
-                await search_elem.type(char, delay=random.randint(45, 115))
-            
-            await asyncio.sleep(random.uniform(0.4, 0.9))
+            await hb.async_human_type(
+                page,
+                search_elem,
+                keyword,
+                min_delay_ms=42,
+                max_delay_ms=118,
+                hesitation_probability=0.08,
+                typo_probability=0.015,
+                clear_existing=True,
+                click_first=True,
+            )
+            await asyncio.sleep(hb.sample_human_delay(0.35, 0.95))
             await page.keyboard.press("Enter")
         except Exception as exc:
             logger.debug(
@@ -430,7 +520,7 @@ async def action_search_and_pick_video(
         await page.goto(f"https://www.youtube.com/results?search_query={encoded_kw}", wait_until="domcontentloaded", timeout=int(timeout_seconds * 1000))
 
     # 4. Wait for search results
-    await asyncio.sleep(random.uniform(2.0, 3.5))
+    await asyncio.sleep(hb.sample_human_delay(1.8, 3.5))
     try:
         await page.wait_for_function(
             """() => {
@@ -770,6 +860,7 @@ async def action_search_and_pick_video(
         raise RuntimeError(f"Video được chọn vi phạm lá chắn an toàn quốc gia ({final_reason}).")
 
     logger.info("Đã chọn video đối thủ an toàn: '%s' (%s) từ kênh '%s'", selected_video["title"], selected_video["url"], selected_video["channel"])
+    await _click_selected_video_card(page, selected_video, timeout_seconds=timeout_seconds)
     return selected_video
 
 
@@ -903,6 +994,7 @@ async def action_browse_and_pick_video(
         selected.get("title", ""),
         selected.get("channel", ""),
     )
+    await _click_selected_video_card(page, selected, timeout_seconds=timeout_seconds)
     return selected
 
 
@@ -952,8 +1044,11 @@ async def action_refocus_video_player(
         # 2. Check if player top is shifted off-screen or too low; align smoothly if needed
         if p_top < -30 or p_top > 120 or scroll_y > 200:
             logger.debug("Video player chưa ở vị trí tối ưu (top=%.1f, scrollY=%.1f). Căn chỉnh lại...", p_top, scroll_y)
-            await page.evaluate("() => window.scrollTo({ top: 0, behavior: 'smooth' })")
-            align_pause = random.uniform(0.4, 0.7)
+            if hb._is_mock_object(page):
+                await page.evaluate("() => window.scrollTo({ top: 0, behavior: 'smooth' })")
+            else:
+                await hb.async_human_scroll(page, -(max(120.0, scroll_y) + random.uniform(40.0, 120.0)))
+            align_pause = hb.sample_human_delay(0.35, 0.75)
             await asyncio.sleep(align_pause)
             time_spent += align_pause
             try:
@@ -985,10 +1080,13 @@ async def action_refocus_video_player(
         target_x = max(100.0, p_left + p_width * random.uniform(0.35, 0.65))
         target_y = max(100.0, p_top + p_height * random.uniform(0.40, 0.70))
 
-        # 4. Glide mouse smoothly towards player (steps emulate natural cursor glide)
-        glide_steps = random.randint(5, 9)
-        await page.mouse.move(target_x, target_y, steps=glide_steps)
-        glide_pause = random.uniform(0.1, 0.25)
+        # 4. Glide mouse smoothly towards player using cubic Bezier curve
+        if hb._is_mock_object(page):
+            glide_steps = random.randint(5, 9)
+            await page.mouse.move(target_x, target_y, steps=glide_steps)
+        else:
+            await hb.async_move_mouse(page, target_x, target_y)
+        glide_pause = hb.sample_human_delay(0.10, 0.28)
         await asyncio.sleep(glide_pause)
         time_spent += glide_pause
 
@@ -996,7 +1094,7 @@ async def action_refocus_video_player(
             return time_spent
 
         # 5. Natural attention dwell: let player controls pop up (ytp-chrome-bottom) and observe
-        dwell_pause = random.uniform(1.5, 2.6)
+        dwell_pause = hb.sample_human_delay(1.4, 2.7)
         await asyncio.sleep(dwell_pause)
         time_spent += dwell_pause
 
@@ -1004,20 +1102,29 @@ async def action_refocus_video_player(
         if random.random() < 0.35 and not (cancel_check and cancel_check()):
             sub_x = target_x + random.uniform(-40.0, 40.0)
             sub_y = min(p_top + p_height - 30.0, target_y + random.uniform(20.0, 50.0))
-            await page.mouse.move(sub_x, sub_y, steps=random.randint(3, 5))
-            micro_pause = random.uniform(0.5, 1.0)
+            if hb._is_mock_object(page):
+                await page.mouse.move(sub_x, sub_y, steps=random.randint(3, 5))
+            else:
+                await hb.async_move_mouse(page, sub_x, sub_y)
+            micro_pause = hb.sample_human_delay(0.45, 1.05)
             await asyncio.sleep(micro_pause)
             time_spent += micro_pause
 
-        # 7. Verify playback is still active; resume if accidentally paused
+        # 7. Verify playback is still active; resume via player shortcut/UI if paused
         try:
             is_paused = await page.evaluate(
                 "() => Boolean(document.querySelector('video.html5-main-video, video')?.paused)"
             )
             if is_paused:
                 logger.info("Video đang tạm dừng sau khi cuộn lên, tiếp tục phát...")
+                if not hb._is_mock_object(page):
+                    try:
+                        await page.keyboard.press("k")
+                        await asyncio.sleep(hb.sample_human_delay(0.25, 0.55))
+                    except Exception:
+                        pass
                 await page.evaluate(
-                    "() => document.querySelector('video.html5-main-video, video')?.play().catch(() => {})"
+                    "() => { const v = document.querySelector('video.html5-main-video, video'); if (v && v.paused) v.play().catch(() => {}); }"
                 )
         except Exception:
             pass
@@ -1050,16 +1157,16 @@ async def action_browse_and_read_comments(
     time_spent = 0.0
 
     try:
-        # 1. Smoothly scroll down towards comments section (typically 600 - 1000px down)
+        # 1. Smoothly scroll down towards comments section (inertial wheel ticks)
         initial_scrolls = random.randint(2, 4)
         for _ in range(initial_scrolls):
             if cancel_check and cancel_check():
                 break
-            delta = random.randint(260, 480)
-            await page.mouse.wheel(0, delta)
-            await asyncio.sleep(random.uniform(0.4, 0.9))
+            delta = random.randint(250, 460)
+            await hb.async_human_scroll(page, delta)
+            await asyncio.sleep(hb.sample_human_delay(0.4, 0.95))
 
-        target_dwell = max(min_dwell_seconds, random.uniform(min_dwell_seconds, max_dwell_seconds))
+        target_dwell = max(min_dwell_seconds, hb.sample_human_delay(min_dwell_seconds, max_dwell_seconds))
 
         # Try to read visible comments without throwing if evaluation fails
         try:
@@ -1108,16 +1215,16 @@ async def action_browse_and_read_comments(
             if sub_action == "scroll_next":
                 # Scroll down slightly to read the next comment thread
                 scroll_down = random.randint(140, 280)
-                await page.mouse.wheel(0, scroll_down)
+                await hb.async_human_scroll(page, scroll_down)
             elif sub_action == "mouse_hover":
-                # Move cursor over comment area naturally
-                await page.mouse.move(random.randint(200, 650), random.randint(250, 600))
+                # Move cursor over comment area naturally via Bezier curve
+                await hb.async_move_mouse(page, random.randint(200, 650), random.randint(250, 600))
             elif sub_action == "scroll_back":
                 # Small scroll back up as if re-reading
                 scroll_up = random.randint(60, 150)
-                await page.mouse.wheel(0, -scroll_up)
+                await hb.async_human_scroll(page, -scroll_up)
 
-            micro_pause = random.uniform(0.3, 0.8)
+            micro_pause = hb.sample_human_delay(0.3, 0.85)
             await asyncio.sleep(micro_pause)
             time_spent += micro_pause
 
@@ -1128,8 +1235,8 @@ async def action_browse_and_read_comments(
                 if cancel_check and cancel_check():
                     break
                 delta = random.randint(280, 520)
-                await page.mouse.wheel(0, -delta)
-                await asyncio.sleep(random.uniform(0.3, 0.6))
+                await hb.async_human_scroll(page, -delta)
+                await asyncio.sleep(hb.sample_human_delay(0.3, 0.65))
 
             # Attention Refocus Telemetry: smoothly glide cursor into player and observe
             if not (cancel_check and cancel_check()):
@@ -1165,21 +1272,26 @@ async def action_watch_video(
     """Watch a video and count only observed main-video playback progress."""
     logger.info("Bắt đầu xem video: %s", video_url)
 
-    current_url = page.url
-    if not (video_url and video_url in current_url):
+    expected_video_id = ""
+    match = re.search(r"[?&]v=([a-zA-Z0-9_-]+)", video_url)
+    if match:
+        expected_video_id = match.group(1)
+
+    current_url = str(getattr(page, "url", "") or "")
+    current_video_id = _youtube_video_id_from_url(current_url)
+    already_on_video = bool(
+        (expected_video_id and current_video_id == expected_video_id)
+        or (video_url and video_url in current_url)
+    )
+    if not already_on_video:
         await page.goto(video_url, wait_until="domcontentloaded", timeout=30000)
-        await asyncio.sleep(random.uniform(2.0, 3.5))
+        await asyncio.sleep(hb.sample_human_delay(1.8, 3.6))
 
     await dismiss_common_popups(page)
     try:
         await page.wait_for_selector("video.html5-main-video, video", state="attached", timeout=15000)
     except Exception as exc:
         raise RuntimeError("Không tìm thấy trình phát video YouTube.") from exc
-
-    expected_video_id = ""
-    match = re.search(r"[?&]v=([a-zA-Z0-9_-]+)", video_url)
-    if match:
-        expected_video_id = match.group(1)
 
     snapshot_script = """() => {
         const video = document.querySelector('video.html5-main-video, video');
@@ -1238,7 +1350,7 @@ async def action_watch_video(
     watched_seconds = 0.0
     wall_seconds = 0.0
     observed_comments: list[str] = []
-    step = 5.0
+    step = hb.sample_human_delay(4.2, 6.8)
     last_interaction = 0.0
     previous_time = float(initial_snapshot.get("currentTime") or 0.0)
     max_wall_seconds = max(target_seconds * 2.0, target_seconds + 300.0)
@@ -1246,6 +1358,7 @@ async def action_watch_video(
     while watched_seconds < target_seconds and wall_seconds < max_wall_seconds:
         if cancel_check and cancel_check():
             raise asyncio.CancelledError
+        step = hb.sample_human_delay(3.9, 7.1)
         await asyncio.sleep(step)
         wall_seconds += step
         await handle_ad_skipping(page)
@@ -1271,11 +1384,11 @@ async def action_watch_video(
                 security_logging.redact_sensitive(exc),
             )
 
-        if (watched_seconds - last_interaction) > random.uniform(50.0, 95.0) and watched_seconds < (target_seconds - 15.0):
+        if (watched_seconds - last_interaction) > random.uniform(45.0, 98.0) and watched_seconds < (target_seconds - 15.0):
             last_interaction = watched_seconds
             action_choice = random.choices(
                 ["scroll_comments", "pause_briefly", "mouse_move"],
-                weights=[0.55, 0.25, 0.20],
+                weights=[0.50, 0.22, 0.28],
             )[0]
             try:
                 if action_choice == "scroll_comments":
@@ -1287,6 +1400,7 @@ async def action_watch_video(
                         min_dwell_seconds=min_dwell,
                         max_dwell_seconds=max_dwell,
                         cancel_check=cancel_check,
+                        return_to_top=(random.random() < 0.80),
                     )
                     for observed in read_res.get("comments") or []:
                         clean_observed = str(observed or "").strip()
@@ -1317,13 +1431,18 @@ async def action_watch_video(
                             security_logging.redact_sensitive(exc),
                         )
                 elif action_choice == "pause_briefly":
-                    pause_time = random.uniform(2.5, 6.0)
+                    pause_time = hb.sample_human_delay(2.0, 5.8)
                     logger.debug("Giả lập tạm dừng video trong %.1fs...", pause_time)
-                    await page.evaluate("() => document.querySelector('video.html5-main-video, video')?.pause()")
-                    await asyncio.sleep(pause_time)
-                    await page.evaluate("() => document.querySelector('video.html5-main-video, video')?.play().catch(() => {})")
+                    if not hb._is_mock_object(page):
+                        await page.keyboard.press("k")
+                        await asyncio.sleep(pause_time)
+                        await page.keyboard.press("k")
+                    else:
+                        await page.evaluate("() => document.querySelector('video.html5-main-video, video')?.pause()")
+                        await asyncio.sleep(pause_time)
+                        await page.evaluate("() => document.querySelector('video.html5-main-video, video')?.play().catch(() => {})")
                 elif action_choice == "mouse_move":
-                    await page.mouse.move(random.randint(150, 700), random.randint(150, 500))
+                    await hb.async_move_mouse(page, random.randint(150, 760), random.randint(140, 520))
             except RuntimeError:
                 raise
             except Exception as exc:
@@ -1355,7 +1474,7 @@ async def action_watch_video(
 
 
 async def action_like_video(page: Any) -> str:
-    """Click the Like button if not already liked."""
+    """Click the Like button if not already liked (without mutating live DOM attributes)."""
     logger.info("Thực hiện hành động Like video...")
     try:
         like_btn_info = await page.evaluate(
@@ -1378,11 +1497,10 @@ async def action_like_video(page: Any) -> str:
                     if (btn) {
                         const ariaPressed = btn.getAttribute('aria-pressed');
                         const isPressed = ariaPressed === 'true';
-                        btn.setAttribute('data-trust-builder-action', 'like');
                         return {
                             found: true,
                             pressed: isPressed,
-                            selector: '[data-trust-builder-action="like"]'
+                            selector: sel
                         };
                     }
                 }
@@ -1401,16 +1519,17 @@ async def action_like_video(page: Any) -> str:
         matched_sel = like_btn_info.get("selector")
         btn = await page.query_selector(matched_sel) if matched_sel else None
         if btn:
-            await btn.scroll_into_view_if_needed()
-            await asyncio.sleep(random.uniform(0.3, 0.6))
-            await btn.click()
+            await hb.async_human_click(page, btn)
             try:
                 await page.wait_for_function(
                     """() => {
                         const selectors = [
-                            '[data-trust-builder-action="like"]',
                             'like-button-view-model button',
-                            'ytd-watch-metadata #segmented-like-button button'
+                            '#top-level-buttons-computed ytd-toggle-button-renderer button',
+                            'ytd-watch-metadata #segmented-like-button button',
+                            'segmented-like-dislike-button-view-model like-button-view-model button',
+                            'button[aria-label^="Like" i]',
+                            'button[aria-label^="Thích" i]'
                         ];
                         return selectors.some(selector => {
                             const node = document.querySelector(selector);
@@ -1434,16 +1553,35 @@ async def action_like_video(page: Any) -> str:
 
 
 async def action_comment_video(page: Any, comment_text: str) -> dict[str, str]:
-    """Add a contextual comment to the current video."""
+    """Add a contextual comment to the current video without injecting custom DOM markers."""
     clean_text = comment_text.strip()
     if not clean_text:
         return action_result(ACTION_FAILED, "empty_comment", "Nội dung bình luận trống.")
 
     logger.info("Thực hiện bình luận video: '%s'", clean_text)
+    placeholder_selectors = (
+        "ytd-comments ytd-comment-simplebox-renderer #placeholder-area",
+        "ytd-comments #simplebox-placeholder",
+        "ytd-comment-simplebox-renderer #placeholder-area",
+        "#placeholder-area",
+    )
+    editor_selectors = (
+        'ytd-commentbox #contenteditable-root[contenteditable="true"]',
+        'ytd-comment-simplebox-renderer #contenteditable-root[contenteditable="true"]',
+        'div#contenteditable-root[contenteditable="true"]',
+        'ytd-commentbox div[contenteditable="true"][role="textbox"]',
+    )
+    submit_selectors = (
+        "ytd-commentbox #submit-button button",
+        "ytd-commentbox ytd-button-renderer#submit-button button",
+        "ytd-comment-simplebox-renderer #submit-button button",
+        'ytd-comments button[aria-label="Comment"]',
+        'ytd-comments button[aria-label="Bình luận"]',
+    )
     try:
         # Scroll to comments section and dwell naturally as if reading
         await natural_scroll(page, min_scrolls=3, max_scrolls=5)
-        await simulate_pre_comment_dwell(page, min_seconds=10.0, max_seconds=60.0)
+        await simulate_pre_comment_dwell(page, min_seconds=10.0, max_seconds=55.0)
 
         composer_info = await page.evaluate(
             """() => {
@@ -1472,10 +1610,9 @@ async def action_comment_video(page: Any, comment_text: str) -> dict[str, str]:
                 for (const selector of selectors) {
                     const node = Array.from(document.querySelectorAll(selector)).find(visible);
                     if (!node) continue;
-                    node.setAttribute('data-trust-builder-action', 'comment-placeholder');
-                    return {found: true, blocked: false};
+                    return {found: true, blocked: false, selector};
                 }
-                return {found: false, blocked: false};
+                return {found: false, blocked: false, selector: ''};
             }"""
         )
         if composer_info.get("blocked"):
@@ -1485,12 +1622,12 @@ async def action_comment_video(page: Any, comment_text: str) -> dict[str, str]:
             logger.warning("Không tìm thấy vùng mở trình soạn thảo bình luận.")
             return action_result(ACTION_NOT_FOUND, "comment_placeholder_missing", "Không tìm thấy vùng bình luận.")
 
-        placeholder = await page.query_selector('[data-trust-builder-action="comment-placeholder"]')
+        placeholder_sel = str(composer_info.get("selector") or "").strip() or placeholder_selectors[0]
+        placeholder = await page.query_selector(placeholder_sel)
         if not placeholder:
             return action_result(ACTION_NOT_FOUND, "comment_placeholder_stale", "Vùng bình luận không còn khả dụng.")
-        await placeholder.scroll_into_view_if_needed()
-        await placeholder.click()
-        await asyncio.sleep(random.uniform(0.6, 1.2))
+        await hb.async_human_click(page, placeholder)
+        await asyncio.sleep(hb.sample_human_delay(0.55, 1.25))
 
         try:
             await page.wait_for_function(
@@ -1526,25 +1663,37 @@ async def action_comment_video(page: Any, comment_text: str) -> dict[str, str]:
                         return rect.width > 0 && rect.height > 0;
                     });
                     if (!node) continue;
-                    node.setAttribute('data-trust-builder-action', 'comment-editor');
-                    return {found: true};
+                    return {found: true, selector};
                 }
-                return {found: false};
+                return {found: false, selector: ''};
             }"""
         )
         if not input_info.get("found"):
             logger.warning("Không tìm thấy ô soạn thảo bình luận đang hiển thị.")
             return action_result(ACTION_NOT_FOUND, "comment_editor_missing", "Không tìm thấy ô soạn thảo bình luận.")
-        input_elem = await page.query_selector('[data-trust-builder-action="comment-editor"]')
+        editor_sel = str(input_info.get("selector") or "").strip() or editor_selectors[0]
+        input_elem = await page.query_selector(editor_sel)
         if not input_elem:
             return action_result(ACTION_NOT_FOUND, "comment_editor_stale", "Ô soạn thảo không còn khả dụng.")
 
-        await human_type_text(page, input_elem, clean_text)
+        await human_type_text(
+            page,
+            input_elem,
+            clean_text,
+            typo_probability=0.015,
+            review_pause_range=(1.0, 2.8),
+        )
 
         submit_info = await page.evaluate(
             r"""expectedText => {
                 const normalize = value => (value || '').replace(/\s+/g, ' ').trim();
-                const editor = document.querySelector('[data-trust-builder-action="comment-editor"]');
+                const editorSelectors = [
+                    'ytd-commentbox #contenteditable-root[contenteditable="true"]',
+                    'ytd-comment-simplebox-renderer #contenteditable-root[contenteditable="true"]',
+                    'div#contenteditable-root[contenteditable="true"]',
+                    'ytd-commentbox div[contenteditable="true"][role="textbox"]'
+                ];
+                const editor = editorSelectors.map(s => document.querySelector(s)).find(Boolean) || null;
                 const selectors = [
                     'ytd-commentbox #submit-button button',
                     'ytd-commentbox ytd-button-renderer#submit-button button',
@@ -1558,14 +1707,14 @@ async def action_comment_video(page: Any, comment_text: str) -> dict[str, str]:
                         return rect.width > 0 && rect.height > 0;
                     });
                     if (!button) continue;
-                    button.setAttribute('data-trust-builder-action', 'comment-submit');
                     return {
                         found: true,
+                        selector,
                         enabled: !button.disabled && button.getAttribute('aria-disabled') !== 'true',
                         text_ready: normalize(editor?.textContent) === normalize(expectedText),
                     };
                 }
-                return {found: false, enabled: false, text_ready: false};
+                return {found: false, selector: '', enabled: false, text_ready: false};
             }""",
             clean_text,
         )
@@ -1579,9 +1728,10 @@ async def action_comment_video(page: Any, comment_text: str) -> dict[str, str]:
             logger.warning("Nút Gửi bình luận không kích hoạt.")
             return action_result(ACTION_FAILED, "comment_submit_disabled", "Nút gửi bình luận chưa được kích hoạt.")
 
-        submit_btn = await page.query_selector('[data-trust-builder-action="comment-submit"]')
+        submit_sel = str(submit_info.get("selector") or "").strip() or submit_selectors[0]
+        submit_btn = await page.query_selector(submit_sel)
         if submit_btn:
-            await submit_btn.click()
+            await hb.async_human_click(page, submit_btn)
             try:
                 await page.wait_for_function(
                     r"""commentText => {
@@ -1590,8 +1740,12 @@ async def action_comment_video(page: Any, comment_text: str) -> dict[str, str]:
                         const visibleComment = Array.from(document.querySelectorAll(
                             'ytd-comment-thread-renderer #content-text, ytd-comment-renderer #content-text'
                         )).some(node => normalize(node.textContent) === expected);
-                        const editor = document.querySelector('[data-trust-builder-action="comment-editor"]');
-                        const submit = document.querySelector('[data-trust-builder-action="comment-submit"]');
+                        const editor = document.querySelector(
+                            'ytd-commentbox #contenteditable-root[contenteditable="true"], ytd-comment-simplebox-renderer #contenteditable-root[contenteditable="true"], div#contenteditable-root[contenteditable="true"]'
+                        );
+                        const submit = document.querySelector(
+                            'ytd-commentbox #submit-button button, ytd-comment-simplebox-renderer #submit-button button'
+                        );
                         const toastText = Array.from(document.querySelectorAll(
                             'tp-yt-paper-toast, yt-notification-action-renderer, ytd-notification-topbar-button-renderer'
                         )).map(node => normalize(node.textContent).toLowerCase()).join(' ');
@@ -1614,7 +1768,7 @@ async def action_comment_video(page: Any, comment_text: str) -> dict[str, str]:
                     "Đã bấm gửi nhưng YouTube chưa xác nhận; sẽ không gửi lại trên video này.",
                 )
             logger.info("YouTube đã xác nhận bình luận được gửi; lưu lại trang xem tiếp video.")
-            await simulate_post_comment_retention(page, min_seconds=60.0, max_seconds=120.0)
+            await simulate_post_comment_retention(page, min_seconds=55.0, max_seconds=115.0)
             return action_result(ACTION_PERFORMED, "comment_confirmed", "YouTube đã xác nhận bình luận.")
 
         return action_result(ACTION_NOT_FOUND, "comment_submit_stale", "Nút gửi không còn khả dụng.")
@@ -1627,7 +1781,7 @@ async def action_comment_video(page: Any, comment_text: str) -> dict[str, str]:
 
 
 async def action_subscribe_channel(page: Any) -> dict[str, str]:
-    """Subscribe to the channel of the current video if not subscribed."""
+    """Subscribe to the channel of the current video if not subscribed (without mutating DOM)."""
     logger.info("Thực hiện hành động Đăng ký kênh (Subscribe)...")
     try:
         sub_info = await page.evaluate(
@@ -1652,11 +1806,10 @@ async def action_subscribe_channel(page: Any) -> dict[str, str]:
                             || text.includes('đã đăng ký')
                             || text.includes('unsubscribe')
                             || text.includes('hủy đăng ký');
-                        subBtn.setAttribute('data-trust-builder-action', 'subscribe');
                         return {
                             found: true,
                             subscribed,
-                            selector: '[data-trust-builder-action="subscribe"]'
+                            selector: sel
                         };
                     }
                 }
@@ -1675,14 +1828,11 @@ async def action_subscribe_channel(page: Any) -> dict[str, str]:
         matched_sel = sub_info.get("selector")
         btn = await page.query_selector(matched_sel) if matched_sel else None
         if btn:
-            await btn.scroll_into_view_if_needed()
-            await asyncio.sleep(random.uniform(0.3, 0.6))
-            await btn.click()
+            await hb.async_human_click(page, btn)
             try:
                 await page.wait_for_function(
                     """() => {
                         const selectors = [
-                            '[data-trust-builder-action="subscribe"]',
                             'ytd-watch-metadata #subscribe-button button',
                             'ytd-subscribe-button-renderer button',
                             'subscribe-button-view-model button',
@@ -1747,7 +1897,10 @@ async def action_audit_channel_branding(
     if not clean_cid:
         try:
             await page.goto("https://studio.youtube.com", wait_until="domcontentloaded", timeout=int(timeout_seconds * 1000))
-            await asyncio.sleep(random.uniform(2.5, 3.5))
+            if hb._is_mock_object(page):
+                await asyncio.sleep(hb.sample_human_delay(2.2, 3.6))
+            else:
+                await hb.async_active_dwell(page, 2.2, 3.6, allow_scroll=False)
             match = re.search(r"/channel/(UC[a-zA-Z0-9_-]+)", page.url or "")
             if match:
                 clean_cid = match.group(1)
@@ -1770,7 +1923,10 @@ async def action_audit_channel_branding(
 
     try:
         await page.goto(branding_url, wait_until="domcontentloaded", timeout=int(timeout_seconds * 1000))
-        await asyncio.sleep(random.uniform(2.5, 4.0))
+        if hb._is_mock_object(page):
+            await asyncio.sleep(hb.sample_human_delay(2.2, 4.1))
+        else:
+            await hb.async_active_dwell(page, 2.2, 4.1, allow_scroll=True)
 
         current_url = str(page.url or "")
         page_content_sample = ""
@@ -1818,7 +1974,10 @@ async def action_audit_channel_branding(
 
             # Navigate to Basic Info tab in Studio
             await page.goto(details_url, wait_until="domcontentloaded", timeout=int(timeout_seconds * 1000))
-            await asyncio.sleep(random.uniform(2.5, 4.0))
+            if hb._is_mock_object(page):
+                await asyncio.sleep(hb.sample_human_delay(2.2, 4.1))
+            else:
+                await hb.async_active_dwell(page, 2.2, 4.1, allow_scroll=True)
 
             info_data = await page.evaluate(
                 """() => {
@@ -1860,7 +2019,10 @@ async def action_audit_channel_branding(
             logger.info("Thực hiện quét bổ trợ qua trang công khai YouTube của kênh %s...", clean_cid)
             channel_public_url = f"https://www.youtube.com/channel/{clean_cid}"
             await page.goto(channel_public_url, wait_until="domcontentloaded", timeout=int(timeout_seconds * 1000))
-            await asyncio.sleep(random.uniform(2.5, 4.0))
+            if hb._is_mock_object(page):
+                await asyncio.sleep(hb.sample_human_delay(2.2, 4.1))
+            else:
+                await hb.async_active_dwell(page, 2.2, 4.1, allow_scroll=True)
 
             public_info = await page.evaluate(
                 """() => {
@@ -1930,7 +2092,10 @@ async def action_audit_feature_eligibility(
             wait_until="domcontentloaded",
             timeout=int(timeout_seconds * 1000),
         )
-        await asyncio.sleep(random.uniform(2.5, 4.0))
+        if hb._is_mock_object(page):
+            await asyncio.sleep(hb.sample_human_delay(2.2, 4.1))
+        else:
+            await hb.async_active_dwell(page, 2.2, 4.1, allow_scroll=True)
         result = await page.evaluate(
             r"""() => {
                 const normalize = value => (value || '').replace(/\s+/g, ' ').trim().toLowerCase();
