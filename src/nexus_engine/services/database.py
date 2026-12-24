@@ -1453,6 +1453,11 @@ def init_db():
             checkpoint_data_json TEXT DEFAULT '{}',
             checkpoint_screenshot TEXT DEFAULT '',
             can_resume INTEGER DEFAULT 0,
+            active_job_id TEXT DEFAULT '',
+            claimed_at TEXT DEFAULT '',
+            last_error_id TEXT DEFAULT '',
+            error_code TEXT DEFAULT '',
+            error_retryable INTEGER DEFAULT 0,
             created_at TEXT DEFAULT '',
             updated_at TEXT DEFAULT '',
             UNIQUE(youtube_id, target_page_id)
@@ -1501,6 +1506,11 @@ def init_db():
         "checkpoint_data_json TEXT DEFAULT '{}'",
         "checkpoint_screenshot TEXT DEFAULT ''",
         "can_resume INTEGER DEFAULT 0",
+        "active_job_id TEXT DEFAULT ''",
+        "claimed_at TEXT DEFAULT ''",
+        "last_error_id TEXT DEFAULT ''",
+        "error_code TEXT DEFAULT ''",
+        "error_retryable INTEGER DEFAULT 0",
     ):
         try:
             c.execute(
@@ -7534,6 +7544,310 @@ def get_fb_crossposter_queue_item(item_id: int) -> dict | None:
         conn.close()
 
 
+def _ensure_fb_queue_ownership_columns(conn: sqlite3.Connection) -> None:
+    """Make ownership metadata available for legacy and isolated databases."""
+    existing = {
+        str(row[1]) for row in conn.execute("PRAGMA table_info(fb_crossposter_queue)")
+    }
+    definitions = {
+        "active_job_id": "TEXT DEFAULT ''",
+        "claimed_at": "TEXT DEFAULT ''",
+        "last_error_id": "TEXT DEFAULT ''",
+        "error_code": "TEXT DEFAULT ''",
+        "error_retryable": "INTEGER DEFAULT 0",
+    }
+    for column, definition in definitions.items():
+        if column not in existing:
+            conn.execute(
+                f"ALTER TABLE fb_crossposter_queue ADD COLUMN {column} {definition}"
+            )
+
+
+def enqueue_fb_crosspost_system_job(
+    item_id: int,
+    *,
+    operation: str,
+    publish_now: bool,
+    title: str,
+) -> tuple[dict, bool]:
+    """Atomically claim one queue item and enqueue at most one active Facebook job."""
+    normalized_operation = str(operation or "publish").strip() or "publish"
+    now = utc_now()
+    conn = sqlite3.connect(str(DB_PATH), timeout=30, isolation_level=None)
+    conn.row_factory = sqlite3.Row
+    try:
+        _ensure_fb_queue_ownership_columns(conn)
+        conn.execute("BEGIN IMMEDIATE")
+        item = conn.execute(
+            "SELECT * FROM fb_crossposter_queue WHERE id = ?",
+            (int(item_id),),
+        ).fetchone()
+        if item is None:
+            raise ValueError(f"Không tìm thấy video ID #{item_id} trong hàng đợi")
+
+        active_job = None
+        owner_id = str(item["active_job_id"] or "").strip()
+        if owner_id:
+            active_job = conn.execute(
+                """
+                SELECT * FROM system_jobs
+                WHERE id = ? AND job_type = 'fb_crosspost'
+                  AND status IN ('queued', 'running', 'retry_wait', 'paused')
+                  AND cancel_requested = 0
+                """,
+                (owner_id,),
+            ).fetchone()
+
+        if active_job is None:
+            candidates = conn.execute(
+                """
+                SELECT * FROM system_jobs
+                WHERE job_type = 'fb_crosspost'
+                  AND status IN ('queued', 'running', 'retry_wait', 'paused')
+                  AND cancel_requested = 0
+                ORDER BY created_at ASC, id ASC
+                """
+            ).fetchall()
+            for candidate in candidates:
+                try:
+                    payload = json.loads(candidate["payload_json"] or "{}")
+                except (TypeError, json.JSONDecodeError):
+                    payload = {}
+                if int(payload.get("item_id") or 0) == int(item_id):
+                    active_job = candidate
+                    owner_id = str(candidate["id"])
+                    break
+
+        if active_job is not None:
+            if normalized_operation == "resume" and str(active_job["status"] or "") == "paused":
+                try:
+                    payload = json.loads(active_job["payload_json"] or "{}")
+                except (TypeError, json.JSONDecodeError):
+                    payload = {}
+                payload.update({
+                    "item_id": int(item_id),
+                    "operation": "resume",
+                    "publish_now": bool(publish_now),
+                })
+                conn.execute(
+                    """
+                    UPDATE system_jobs
+                    SET status = 'queued', progress = 'Đang chờ tiếp tục từ checkpoint',
+                        payload_json = ?, error = '', started_at = '', finished_at = '',
+                        next_retry_at = '', cancel_requested = 0, updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (json.dumps(payload, ensure_ascii=False), now, owner_id),
+                )
+            conn.execute(
+                """
+                UPDATE fb_crossposter_queue
+                SET active_job_id = ?, claimed_at = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (owner_id, now, now, int(item_id)),
+            )
+            conn.execute("COMMIT")
+            existing = get_system_job(owner_id)
+            if existing is None:
+                raise RuntimeError("Không thể đọc lại system job Facebook đang hoạt động")
+            return existing, False
+
+        job_id = f"fb-pub-{int(item_id)}-{uuid.uuid4().hex[:12]}"
+        payload = {
+            "item_id": int(item_id),
+            "youtube_id": str(item["youtube_id"] or ""),
+            "target_page_id": str(item["target_page_id"] or ""),
+            "operation": normalized_operation,
+            "publish_now": bool(publish_now),
+        }
+        conn.execute(
+            """
+            INSERT INTO system_jobs (
+                id, job_type, status, title, progress, payload_json,
+                result_json, error, created_at, updated_at
+            ) VALUES (?, 'fb_crosspost', 'queued', ?, 'Đang chờ trong hàng đợi', ?, '{}', '', ?, ?)
+            """,
+            (job_id, str(title or "Đăng chéo Facebook"), json.dumps(payload, ensure_ascii=False), now, now),
+        )
+        conn.execute(
+            """
+            UPDATE fb_crossposter_queue
+            SET active_job_id = ?, claimed_at = ?, last_error_id = '',
+                error_code = '', error_retryable = 0, updated_at = ?
+            WHERE id = ?
+            """,
+            (job_id, now, now, int(item_id)),
+        )
+        conn.execute("COMMIT")
+    except Exception:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+        raise
+    finally:
+        conn.close()
+
+    created = get_system_job(job_id)
+    if created is None:
+        raise RuntimeError("Không thể đọc lại system job Facebook vừa tạo")
+    return created, True
+
+
+def release_fb_crosspost_claim(
+    item_id: int,
+    job_id: str,
+    *,
+    error_id: str = "",
+    error_code: str = "",
+    retryable: bool = False,
+) -> bool:
+    """Release only the claim owned by job_id and optionally persist safe error metadata."""
+    conn = sqlite3.connect(str(DB_PATH), timeout=30)
+    try:
+        _ensure_fb_queue_ownership_columns(conn)
+        cursor = conn.execute(
+            """
+            UPDATE fb_crossposter_queue
+            SET active_job_id = '', claimed_at = '', last_error_id = ?,
+                error_code = ?, error_retryable = ?, updated_at = ?
+            WHERE id = ? AND active_job_id = ?
+            """,
+            (
+                str(error_id or ""),
+                str(error_code or ""),
+                1 if retryable else 0,
+                utc_now(),
+                int(item_id),
+                str(job_id or ""),
+            ),
+        )
+        conn.commit()
+        return int(cursor.rowcount or 0) > 0
+    finally:
+        conn.close()
+
+
+def claim_fb_crosspost_item_for_job(item_id: int, job_id: str) -> bool:
+    """Attach an already-created active Facebook job to one unowned queue item."""
+    clean_job_id = str(job_id or "").strip()
+    if not clean_job_id:
+        return False
+    conn = sqlite3.connect(str(DB_PATH), timeout=30, isolation_level=None)
+    try:
+        _ensure_fb_queue_ownership_columns(conn)
+        conn.execute("BEGIN IMMEDIATE")
+        job = conn.execute(
+            """
+            SELECT 1 FROM system_jobs
+            WHERE id = ? AND job_type = 'fb_crosspost'
+              AND status IN ('queued', 'running', 'retry_wait', 'paused')
+              AND cancel_requested = 0
+            """,
+            (clean_job_id,),
+        ).fetchone()
+        if job is None:
+            conn.execute("ROLLBACK")
+            return False
+        item = conn.execute(
+            "SELECT active_job_id FROM fb_crossposter_queue WHERE id = ?",
+            (int(item_id),),
+        ).fetchone()
+        if item is None:
+            conn.execute("ROLLBACK")
+            return False
+        current_owner = str(item[0] or "").strip()
+        if current_owner and current_owner != clean_job_id:
+            owner_active = conn.execute(
+                """
+                SELECT 1 FROM system_jobs
+                WHERE id = ? AND job_type = 'fb_crosspost'
+                  AND status IN ('queued', 'running', 'retry_wait', 'paused')
+                  AND cancel_requested = 0
+                """,
+                (current_owner,),
+            ).fetchone()
+            if owner_active is not None:
+                conn.execute("ROLLBACK")
+                return False
+        now = utc_now()
+        conn.execute(
+            """
+            UPDATE fb_crossposter_queue
+            SET active_job_id = ?, claimed_at = ?, updated_at = ?
+            WHERE id = ?
+            """,
+            (clean_job_id, now, now, int(item_id)),
+        )
+        conn.execute("COMMIT")
+        return True
+    except Exception:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+        raise
+    finally:
+        conn.close()
+
+
+def adopt_active_fb_crosspost_claims() -> int:
+    """Attach legacy active Facebook jobs to queue ownership before orphan recovery."""
+    conn = sqlite3.connect(str(DB_PATH), timeout=30, isolation_level=None)
+    conn.row_factory = sqlite3.Row
+    adopted = 0
+    try:
+        _ensure_fb_queue_ownership_columns(conn)
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute(
+            """
+            UPDATE fb_crossposter_queue
+            SET active_job_id = '', claimed_at = ''
+            WHERE COALESCE(active_job_id, '') != ''
+              AND NOT EXISTS (
+                  SELECT 1 FROM system_jobs j
+                  WHERE j.id = fb_crossposter_queue.active_job_id
+                    AND j.job_type = 'fb_crosspost'
+                    AND j.status IN ('queued', 'running', 'retry_wait', 'paused')
+                    AND j.cancel_requested = 0
+              )
+            """
+        )
+        jobs = conn.execute(
+            """
+            SELECT id, payload_json FROM system_jobs
+            WHERE job_type = 'fb_crosspost'
+              AND status IN ('queued', 'running', 'retry_wait', 'paused')
+              AND cancel_requested = 0
+            ORDER BY created_at ASC, id ASC
+            """
+        ).fetchall()
+        for job in jobs:
+            try:
+                payload = json.loads(job["payload_json"] or "{}")
+            except (TypeError, json.JSONDecodeError):
+                continue
+            item_id = int(payload.get("item_id") or 0)
+            if not item_id:
+                continue
+            cursor = conn.execute(
+                """
+                UPDATE fb_crossposter_queue
+                SET active_job_id = ?, claimed_at = CASE
+                        WHEN COALESCE(claimed_at, '') = '' THEN ? ELSE claimed_at END,
+                    updated_at = ?
+                WHERE id = ? AND COALESCE(active_job_id, '') IN ('', ?)
+                """,
+                (str(job["id"]), utc_now(), utc_now(), item_id, str(job["id"])),
+            )
+            adopted += int(cursor.rowcount or 0)
+        conn.execute("COMMIT")
+        return adopted
+    except Exception:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+        raise
+    finally:
+        conn.close()
+
+
 def update_fb_crossposter_queue_item(item_id: int, fields: dict) -> bool:
     """Update specific fields of a queue item."""
     conn = sqlite3.connect(str(DB_PATH), timeout=30)
@@ -7549,6 +7863,7 @@ def update_fb_crossposter_queue_item(item_id: int, fields: dict) -> bool:
             "upload_retry_count", "upload_next_retry_at", "previous_fb_post_id",
             "cleanup_status", "repair_history_json",
             "checkpoint_phase", "checkpoint_data_json", "checkpoint_screenshot", "can_resume",
+            "active_job_id", "claimed_at", "last_error_id", "error_code", "error_retryable",
         }
         updates = []
         values = []
@@ -8280,16 +8595,49 @@ def reset_fb_queue_schedules_outside_meta_window(
         conn.close()
 
 
-def pause_interrupted_fb_queue_checkpoints() -> int:
-    """Pause resumable pre-Meta queue work left in-flight by a stopped process."""
+def pause_interrupted_fb_queue_checkpoints(
+    *,
+    stale_after_seconds: int | None = None,
+) -> int:
+    """Pause resumable pre-Meta work only when no active Facebook job owns it."""
     conn = sqlite3.connect(str(DB_PATH), timeout=30)
     try:
-        cursor = conn.execute(
+        _ensure_fb_queue_ownership_columns(conn)
+        stale_clause = ""
+        params: list[object] = [utc_now()]
+        if stale_after_seconds is not None:
+            cutoff = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(
+                seconds=max(1, int(stale_after_seconds))
+            )
+            stale_clause = " AND COALESCE(updated_at, '') <= ?"
+            params.append(cutoff.isoformat())
+        has_system_jobs = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'system_jobs'"
+        ).fetchone() is not None
+        owner_clause = ""
+        if has_system_jobs:
+            owner_clause = """
+              AND (
+                    COALESCE(active_job_id, '') = ''
+                    OR NOT EXISTS (
+                        SELECT 1 FROM system_jobs j
+                        WHERE j.id = fb_crossposter_queue.active_job_id
+                          AND j.job_type = 'fb_crosspost'
+                          AND j.status IN ('queued', 'running', 'retry_wait', 'paused')
+                          AND j.cancel_requested = 0
+                    )
+                  )
             """
+        cursor = conn.execute(
+            f"""
             UPDATE fb_crossposter_queue
             SET status = 'checkpoint_paused',
                 scheduled_publish_time = 0,
                 can_resume = 1,
+                active_job_id = '',
+                claimed_at = '',
+                error_code = 'FB_CHECKPOINT_PAUSED',
+                error_retryable = 1,
                 error_message = CASE
                     WHEN COALESCE(error_message, '') = ''
                     THEN 'Tác vụ trước bị gián đoạn; có thể tiếp tục từ checkpoint đã lưu.'
@@ -8307,12 +8655,14 @@ def pause_interrupted_fb_queue_checkpoints() -> int:
               AND COALESCE(upload_video_id, '') = ''
               AND COALESCE(meta_scheduled_publish_time, 0) = 0
               AND COALESCE(meta_state, '') != 'scheduled'
+              {owner_clause}
               AND (
                     status != 'checkpoint_paused'
                     OR COALESCE(scheduled_publish_time, 0) != 0
                   )
+              {stale_clause}
             """,
-            (utc_now(),),
+            params,
         )
         conn.commit()
         return int(cursor.rowcount or 0)

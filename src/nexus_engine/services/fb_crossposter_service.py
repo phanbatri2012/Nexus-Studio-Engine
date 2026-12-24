@@ -25,6 +25,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from pathlib import Path
 from typing import Any, Callable
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -50,7 +51,15 @@ from nexus_engine.services import (
 logger = logging.getLogger(__name__)
 
 TEMP_DOWNLOAD_DIR = DATA_DIR / "fb_crossposter_temp"
-GRAPH_API_VERSION = "v26.0"
+SUPPORTED_GRAPH_API_VERSIONS = {"v26.0", "v27.0"}
+_configured_graph_version = str(
+    os.environ.get("NEXUS_FB_GRAPH_API_VERSION") or "v26.0"
+).strip()
+GRAPH_API_VERSION = (
+    _configured_graph_version
+    if _configured_graph_version in SUPPORTED_GRAPH_API_VERSIONS
+    else "v26.0"
+)
 GRAPH_API_BASE = f"https://graph.facebook.com/{GRAPH_API_VERSION}"
 GRAPH_VIDEO_API_BASE = f"https://graph-video.facebook.com/{GRAPH_API_VERSION}"
 META_THUMBNAIL_MAX_BYTES = 10 * 1024 * 1024
@@ -65,6 +74,26 @@ MIN_REPAIR_LEAD_MINUTES = 30
 FB_BROWSER_CDP_CHECKPOINT = "CP3_CDP_READY"
 FB_BROWSER_CDP_ATTENTION = "fb_browser_cdp"
 FB_BROWSER_REVIEW_ATTENTION = "fb_browser_review"
+FB_PROXY_ATTENTION = "fb_proxy_config"
+
+
+class FacebookCrosspostError(RuntimeError):
+    """Safe structured error shared by API, jobs, and queue diagnostics."""
+
+    code = "FB_CROSSPOST_ERROR"
+    retryable = False
+
+    def __init__(self, message: str, *, error_id: str = "") -> None:
+        super().__init__(message)
+        self.error_id = str(error_id or uuid.uuid4().hex)
+
+
+class FBProxyRequiredError(proxy_utils.ProxyConfigurationError, FacebookCrosspostError):
+    code = "FB_PROXY_REQUIRED"
+    retryable = True
+
+    def __init__(self, message: str, *, error_id: str = "") -> None:
+        FacebookCrosspostError.__init__(self, message, error_id=error_id)
 
 # Concurrency guards for sync
 _sync_lock = threading.Lock()
@@ -142,11 +171,51 @@ def _get_proxy_for_gpm_profile(gpm_profile_id: str) -> str | None:
         raw_proxy = profile_data.get("raw_proxy") or profile_data.get("proxy") or ""
         if not raw_proxy:
             return None
-        proxy_url = proxy_utils.parse_proxy_url(raw_proxy)
-        return proxy_url
+        return proxy_utils.parse_proxy_url(raw_proxy)
     except Exception as exc:
         logger.warning("Không đọc được proxy cho GPM Profile %s: %s", clean_profile_id, exc)
         return None
+
+
+def _require_proxy_for_gpm_profile(
+    gpm_profile_id: str,
+    *,
+    purpose: str,
+) -> str:
+    """Resolve one usable GPM proxy or stop before any network request."""
+    clean_profile_id = str(gpm_profile_id or "").strip()
+    proxy_url = _get_proxy_for_gpm_profile(clean_profile_id)
+    if proxy_url:
+        return proxy_url
+    if not clean_profile_id or clean_profile_id.startswith("local_"):
+        raise FBProxyRequiredError(
+            f"{purpose} cần một GPM Profile có proxy riêng; kết nối trực tiếp đã bị chặn."
+        )
+    raise FBProxyRequiredError(
+        f"GPM Profile {clean_profile_id} chưa có proxy hợp lệ cho {purpose}; kết nối trực tiếp đã bị chặn."
+    )
+
+
+def validate_fb_network_isolation(
+    item: dict[str, Any],
+    settings: dict[str, Any],
+    *,
+    require_source: bool = True,
+) -> dict[str, str]:
+    """Preflight source and target isolation without contacting YouTube or Meta."""
+    source_profile_id = str(settings.get("source_gpm_profile_id") or "").strip()
+    target_profile_id = str(settings.get("target_gpm_profile_id") or "").strip()
+    target_proxy = _require_proxy_for_gpm_profile(
+        target_profile_id,
+        purpose=f"Fanpage {item.get('target_page_id') or ''}".strip(),
+    )
+    result = {"target_proxy": target_proxy}
+    if require_source:
+        result["source_proxy"] = _require_proxy_for_gpm_profile(
+            source_profile_id,
+            purpose=f"nguồn YouTube {item.get('youtube_id') or ''}".strip(),
+        )
+    return result
 
 
 def fb_browser_checkpoint_is_safe_to_resume(item: dict | None) -> bool:
@@ -178,6 +247,60 @@ def get_active_fb_crosspost_job(
     return None
 
 
+def enqueue_fb_crosspost_job(
+    item_id: int,
+    *,
+    operation: str,
+    publish_now: bool = False,
+) -> dict[str, Any]:
+    """Validate isolation and durably enqueue one Facebook queue operation."""
+    item = db.get_fb_crossposter_queue_item(item_id)
+    if not item:
+        raise ValueError(f"Không tìm thấy video ID #{item_id} trong hàng đợi")
+    settings = db.get_fb_crossposter_runtime_settings(
+        str(item.get("target_page_id") or "")
+    )
+    require_source = not (
+        str(operation or "") == "publish_existing"
+        and str(item.get("fb_post_id") or "").strip()
+    )
+    try:
+        validate_fb_network_isolation(
+            item,
+            settings,
+            require_source=require_source,
+        )
+    except FacebookCrosspostError as exc:
+        db.update_fb_crossposter_queue_item(item_id, {
+            "last_error_id": exc.error_id,
+            "error_code": exc.code,
+            "error_retryable": 1 if exc.retryable else 0,
+            "error_message": security_logging.redact_sensitive(exc),
+        })
+        raise
+
+    page_name = str(
+        settings.get("target_fb_page_name")
+        or item.get("target_page_id")
+        or "Fanpage"
+    ).strip()
+    video_title = str(
+        item.get("fb_title") or item.get("original_title") or f"Video #{item_id}"
+    ).strip()
+    job, created = db.enqueue_fb_crosspost_system_job(
+        item_id,
+        operation=operation,
+        publish_now=publish_now,
+        title=f"Đăng Facebook ({page_name}): {video_title[:45]}",
+    )
+    return {
+        "job": job,
+        "created": created,
+        "item_id": int(item_id),
+        "status": "queued" if created else "already_active",
+    }
+
+
 def pause_fb_browser_checkpoint(
     item_id: int,
     error: Exception,
@@ -206,8 +329,11 @@ def pause_fb_browser_checkpoint(
         )
     )
     is_cdp_wait = clean_phase == FB_BROWSER_CDP_CHECKPOINT and is_cdp_error
+    is_proxy_error = isinstance(error, FBProxyRequiredError)
     attention_required = (
-        FB_BROWSER_CDP_ATTENTION if is_cdp_wait else FB_BROWSER_REVIEW_ATTENTION
+        FB_PROXY_ATTENTION
+        if is_proxy_error
+        else (FB_BROWSER_CDP_ATTENTION if is_cdp_wait else FB_BROWSER_REVIEW_ATTENTION)
     )
     can_resume = bool(getattr(error, "can_resume", True))
     persisted_status = "checkpoint_paused" if can_resume else "verifying"
@@ -219,6 +345,14 @@ def pause_fb_browser_checkpoint(
         can_resume=can_resume,
         error_message=error_message,
     )
+    error_code = str(getattr(error, "code", "") or "FB_CHECKPOINT_PAUSED")
+    error_id = str(getattr(error, "error_id", "") or uuid.uuid4().hex)
+    retryable = bool(getattr(error, "retryable", can_resume))
+    db.update_fb_crossposter_queue_item(item_id, {
+        "last_error_id": error_id,
+        "error_code": error_code,
+        "error_retryable": 1 if retryable else 0,
+    })
     result = {
         "success": False,
         "status": persisted_status,
@@ -226,7 +360,14 @@ def pause_fb_browser_checkpoint(
         "checkpoint_phase": clean_phase,
         "can_resume": can_resume,
         "attention_required": attention_required,
-        "missing_configuration": ["browser_cdp"] if is_cdp_wait else [],
+        "missing_configuration": (
+            ["gpm_proxy_info"]
+            if is_proxy_error
+            else (["browser_cdp"] if is_cdp_wait else [])
+        ),
+        "error_id": error_id,
+        "error_code": error_code,
+        "retryable": retryable,
     }
     if screenshot_path:
         result["checkpoint_screenshot"] = screenshot_path
@@ -725,7 +866,9 @@ def resolve_content_tag_ids(
                 "Authorization": f"Bearer {clean_token}",
             },
         )
-        proxy_url = _get_proxy_for_gpm_profile(target_gpm_profile_id)
+        proxy_url = _require_proxy_for_gpm_profile(
+            target_gpm_profile_id, purpose="xác minh content tags Facebook"
+        )
         opener = _build_urllib_opener(proxy_url)
         try:
             with opener.open(request, timeout=15) as response:
@@ -742,6 +885,8 @@ def resolve_content_tag_ids(
                         api_valid_names.add(_normalized_text(name))
             if api_valid_names:
                 skipped = [t for t in skipped if _normalized_text(t) not in api_valid_names]
+        except FBProxyRequiredError:
+            raise
         except Exception as exc:
             logger.debug("Adinterest validation skipped: %s", exc)
 
@@ -815,8 +960,10 @@ def sync_channel_public_videos(
             return {"inserted": 0, "existing": 0, "total_found": 0, "skipped": True}
         _active_sync_targets.add(sync_key)
 
-    proxy_url = _get_proxy_for_gpm_profile(gpm_profile_id)
-    logger.info("Scanning YouTube channel: %s (Proxy: %s, Target Page: %s)", clean_url, proxy_url or "Direct", target_page_id or "Default")
+    proxy_url = _require_proxy_for_gpm_profile(
+        gpm_profile_id, purpose="đồng bộ kênh YouTube"
+    )
+    logger.info("Scanning YouTube channel: %s (Proxy: %s, Target Page: %s)", clean_url, proxy_utils.proxy_display_value(proxy_url), target_page_id or "Default")
 
     channel_display = clean_url.replace("https://www.youtube.com/", "").replace("http://www.youtube.com/", "")
     if not sys_job_id:
@@ -1013,7 +1160,9 @@ def test_fb_connection(page_id: str, access_token: str, gpm_profile_id: str = ""
     if not clean_page_id or not clean_token:
         raise ValueError("Page ID và Access Token không được để trống")
 
-    proxy_url = _get_proxy_for_gpm_profile(gpm_profile_id)
+    proxy_url = _require_proxy_for_gpm_profile(
+        gpm_profile_id, purpose="kiểm tra kết nối Fanpage"
+    )
     url = f"{GRAPH_API_BASE}/{clean_page_id}?fields=id,name,category,link,picture"
 
     req = urllib.request.Request(
@@ -1038,7 +1187,7 @@ def test_fb_connection(page_id: str, access_token: str, gpm_profile_id: str = ""
                 "category": data.get("category"),
                 "link": data.get("link"),
                 "picture": data.get("picture", {}).get("data", {}).get("url"),
-                "proxy_used": proxy_utils.proxy_display_value(proxy_url) or "Direct Local IP",
+                "proxy_used": proxy_utils.proxy_display_value(proxy_url),
             }
     except urllib.error.HTTPError as err:
         err_msg = err.read().decode("utf-8", errors="ignore")
@@ -1083,7 +1232,9 @@ def upload_large_video_resumable(
         raise FileNotFoundError(f"File video không tồn tại: {video_path}")
 
     file_size = video_path.stat().st_size
-    proxy_url = _get_proxy_for_gpm_profile(target_gpm_profile_id)
+    proxy_url = _require_proxy_for_gpm_profile(
+        target_gpm_profile_id, purpose="upload video Facebook resumable"
+    )
     opener = _build_urllib_opener(proxy_url)
 
     logger.info(
@@ -1091,7 +1242,7 @@ def upload_large_video_resumable(
         clean_page_id,
         video_path.name,
         file_size / (1024 * 1024),
-        proxy_utils.proxy_display_value(proxy_url) or "Direct Local IP",
+        proxy_utils.proxy_display_value(proxy_url),
     )
 
     url = f"{GRAPH_VIDEO_API_BASE}/{clean_page_id}/videos"
@@ -1436,7 +1587,9 @@ def upload_video_to_facebook(
             state_callback=state_callback,
         )
 
-    proxy_url = _get_proxy_for_gpm_profile(target_gpm_profile_id)
+    proxy_url = _require_proxy_for_gpm_profile(
+        target_gpm_profile_id, purpose="upload video Facebook"
+    )
     if state_callback:
         state_callback({"upload_phase": "uploading"})
     logger.info(
@@ -1444,7 +1597,7 @@ def upload_video_to_facebook(
         clean_page_id,
         video_path.name,
         file_size // (1024 * 1024),
-        proxy_utils.proxy_display_value(proxy_url) or "Direct Local IP",
+        proxy_utils.proxy_display_value(proxy_url),
     )
 
     url = f"{GRAPH_VIDEO_API_BASE}/{clean_page_id}/videos"
@@ -1689,7 +1842,9 @@ def download_thumbnail(
     elif "hqdefault.jpg" in thumbnail_url:
         candidate_urls.insert(0, thumbnail_url.replace("hqdefault.jpg", "maxresdefault.jpg"))
 
-    proxy_url = _get_proxy_for_gpm_profile(source_gpm_profile_id)
+    proxy_url = _require_proxy_for_gpm_profile(
+        source_gpm_profile_id, purpose="tải thumbnail YouTube"
+    )
     opener = _build_urllib_opener(proxy_url)
 
     for url in candidate_urls:
@@ -1762,7 +1917,9 @@ def get_facebook_video_metadata(
             "Authorization": f"Bearer {clean_token}",
         },
     )
-    proxy_url = _get_proxy_for_gpm_profile(target_gpm_profile_id)
+    proxy_url = _require_proxy_for_gpm_profile(
+        target_gpm_profile_id, purpose="đọc trạng thái video Facebook"
+    )
     opener = _build_urllib_opener(proxy_url)
     try:
         with opener.open(request, timeout=30) as response:
@@ -2298,7 +2455,10 @@ def reconcile_fb_queue_item(item_id: int, *, dry_run: bool = False) -> dict[str,
         )
     ):
         try:
-            proxy_url = _get_proxy_for_gpm_profile(str(settings.get("target_gpm_profile_id") or ""))
+            proxy_url = _require_proxy_for_gpm_profile(
+                str(settings.get("target_gpm_profile_id") or ""),
+                purpose="hoàn tất upload video Facebook",
+            )
             opener = _build_urllib_opener(proxy_url)
             finish_url = f"{GRAPH_VIDEO_API_BASE}/{target_page_id}/videos"
             finish_params: dict[str, str] = {
@@ -2436,7 +2596,9 @@ def _fetch_meta_page_posts_index(target_page_id: str, access_token: str, target_
     """Fetch recent published feed posts and videos from Meta to construct a title match index."""
     if not target_page_id or not access_token:
         return []
-    proxy_url = _get_proxy_for_gpm_profile(target_gpm_profile_id)
+    proxy_url = _require_proxy_for_gpm_profile(
+        target_gpm_profile_id, purpose="đối soát bài đăng Facebook"
+    )
     opener = _build_urllib_opener(proxy_url)
     meta_posts: list[dict[str, Any]] = []
 
@@ -2768,7 +2930,9 @@ def update_facebook_video_metadata(
     if not clean_video_id or not clean_token:
         raise ValueError("Video ID hoặc Access Token Facebook không hợp lệ")
 
-    proxy_url = _get_proxy_for_gpm_profile(target_gpm_profile_id)
+    proxy_url = _require_proxy_for_gpm_profile(
+        target_gpm_profile_id, purpose="cập nhật video Facebook"
+    )
     opener = _build_urllib_opener(proxy_url)
     before = get_facebook_video_metadata(
         clean_video_id,
@@ -2878,7 +3042,9 @@ def delete_facebook_video(
         headers={"User-Agent": "NexusStudio/1.0"},
         method="DELETE",
     )
-    proxy_url = _get_proxy_for_gpm_profile(target_gpm_profile_id)
+    proxy_url = _require_proxy_for_gpm_profile(
+        target_gpm_profile_id, purpose="xóa video Facebook"
+    )
     opener = _build_urllib_opener(proxy_url)
     try:
         with opener.open(request, timeout=30) as response:
@@ -3049,7 +3215,11 @@ def publish_existing_meta_video_now(item_id: int) -> dict[str, Any]:
         },
         method="POST",
     )
-    opener = _build_urllib_opener(_get_proxy_for_gpm_profile(target_profile_id))
+    opener = _build_urllib_opener(
+        _require_proxy_for_gpm_profile(
+            target_profile_id, purpose="phát hành video Facebook đã lên lịch"
+        )
+    )
     try:
         with opener.open(request, timeout=60) as response:
             publish_result = json.loads(response.read().decode("utf-8"))
@@ -3100,9 +3270,10 @@ def _fetch_source_metadata(
             },
         },
     }
-    proxy_url = _get_proxy_for_gpm_profile(source_gpm_profile_id)
-    if proxy_url:
-        options["proxy"] = proxy_url
+    proxy_url = _require_proxy_for_gpm_profile(
+        source_gpm_profile_id, purpose="đọc metadata YouTube"
+    )
+    options["proxy"] = proxy_url
     with YoutubeDL(options) as downloader:
         return downloader.extract_info(youtube_url, download=False) or {}
 
@@ -3429,6 +3600,10 @@ def sync_meta_calendar_preflight(
         raise ValueError("Thiếu Fanpage ID để đồng bộ lịch thực tế từ Meta")
     if not profile_id:
         raise ValueError("Fanpage chưa được gán GPM Profile để đồng bộ Meta Calendar")
+    _require_proxy_for_gpm_profile(
+        profile_id,
+        purpose="đồng bộ Meta Content Calendar qua trình duyệt",
+    )
 
     coroutine = fb_reels_browser_service.read_meta_calendar_occupancy_via_gpm(
         profile_id=profile_id,
@@ -3489,6 +3664,7 @@ def process_queue_item_jit(
     if not item:
         raise ValueError(f"Không tìm thấy video ID #{item_id} trong hàng đợi")
 
+    created_own_job = False
     if not sys_job_id:
         active_job = get_active_fb_crosspost_job(item_id)
         if active_job and not parent_task_id and active_job.get("status") == "paused":
@@ -3527,6 +3703,11 @@ def process_queue_item_jit(
 
     # Idempotency guard: reconcile existing Meta objects instead of creating duplicates.
     existing_post_id = str(item.get("fb_post_id") or "").strip()
+    validate_fb_network_isolation(
+        item,
+        settings,
+        require_source=not (existing_post_id and not force),
+    )
     if existing_post_id and not force:
         reconciled = reconcile_fb_queue_item(item_id)
         reconciled_status = str(reconciled.get("status") or "error")
@@ -3587,8 +3768,23 @@ def process_queue_item_jit(
                     "page_name": page_name,
                 },
             )
+            created_own_job = db.claim_fb_crosspost_item_for_job(
+                item_id, sys_job_id
+            )
+            if not created_own_job:
+                db.update_system_job(
+                    sys_job_id,
+                    status="canceled",
+                    progress="Queue item đã có job Facebook khác sở hữu",
+                    finished_at=db.utc_now(),
+                )
+                raise RuntimeError(
+                    "Queue item đã được một job Facebook khác xử lý."
+                )
         except Exception as sys_exc:
             logger.warning("Could not register fb_crosspost system_job: %s", sys_exc)
+            if db.get_system_job(sys_job_id):
+                raise
 
     if sys_job_id:
         try:
@@ -3652,8 +3848,10 @@ def process_queue_item_jit(
         # Step 1: Set status to downloading
         db.update_fb_checkpoint(item_id, "CP1_SOURCE_READY", status="downloading", error_message="", can_resume=True)
 
-        proxy_url = _get_proxy_for_gpm_profile(source_gpm_profile_id)
-        logger.info("JIT Downloading video %s (#%d) (Proxy: %s)", youtube_id, item_id, proxy_url or "Direct")
+        proxy_url = _require_proxy_for_gpm_profile(
+            source_gpm_profile_id, purpose="tải video YouTube JIT"
+        )
+        logger.info("JIT Downloading video %s (#%d) (Proxy: %s)", youtube_id, item_id, proxy_utils.proxy_display_value(proxy_url))
 
         try:
             ydl_opts: dict[str, Any] = {
@@ -3680,8 +3878,7 @@ def process_queue_item_jit(
                 if candidate_cookie.is_file():
                     ydl_opts["cookiefile"] = str(candidate_cookie)
                     break
-            if proxy_url:
-                ydl_opts["proxy"] = proxy_url
+            ydl_opts["proxy"] = proxy_url
 
             with YoutubeDL(ydl_opts) as ydl:
                 source_info = ydl.extract_info(youtube_url, download=True) or {}
@@ -4179,6 +4376,12 @@ def process_queue_item_jit(
                         pass
         except Exception:
             pass
+        if created_own_job and sys_job_id:
+            current_job = db.get_system_job(sys_job_id) or {}
+            if str(current_job.get("status") or "") in {
+                "completed", "error", "failed", "canceled"
+            }:
+                db.release_fb_crosspost_claim(item_id, sys_job_id)
 
 
 def resume_fb_crossposter_queue_item(
@@ -4190,11 +4393,6 @@ def resume_fb_crossposter_queue_item(
     item = db.get_fb_crossposter_queue_item(item_id)
     if not item:
         raise ValueError(f"Không tìm thấy video ID #{item_id} trong hàng đợi")
-    db.update_fb_crossposter_queue_item(item_id, {
-        "status": "uploading",
-        "error_message": "",
-        "meta_error_message": "",
-    })
     return process_queue_item_jit(item_id, sys_job_id=sys_job_id, publish_now=publish_now)
 
 
@@ -4371,12 +4569,21 @@ def _run_schedule_ahead_worker(
                         or (system_job and system_job.get("status") == "canceled")
                     )
 
-                result = process_queue_item_jit(
-                    item["id"],
-                    parent_task_id=task_id,
-                    cancel_check=is_cancel_requested,
-                    calendar_preflight_done=True,
-                )
+                if not db.claim_fb_crosspost_item_for_job(
+                    int(item["id"]), sys_job_id
+                ):
+                    raise RuntimeError(
+                        "Queue item đã được một job Facebook khác xử lý."
+                    )
+                try:
+                    result = process_queue_item_jit(
+                        item["id"],
+                        parent_task_id=task_id,
+                        cancel_check=is_cancel_requested,
+                        calendar_preflight_done=True,
+                    )
+                finally:
+                    db.release_fb_crosspost_claim(int(item["id"]), sys_job_id)
                 if result.get("status") not in {"meta_scheduled", "published"}:
                     raise RuntimeError(
                         f"Meta chưa xác nhận lịch đăng (trạng thái: {result.get('status') or 'unknown'})"
@@ -4800,9 +5007,13 @@ class FbCrossPosterScheduler:
                     item_id = due_item["id"]
                     logger.info("Executing scheduled publication for queue item #%d (Lead-time: %d mins)", item_id, lead_time_minutes)
                     try:
-                        process_queue_item_jit(item_id)
+                        enqueue_fb_crosspost_job(
+                            int(item_id),
+                            operation="publish",
+                            publish_now=False,
+                        )
                     except Exception as pub_exc:
-                        logger.error("Scheduled publication failed for item #%d: %s", item_id, pub_exc)
+                        logger.error("Scheduled publication enqueue failed for item #%d: %s", item_id, pub_exc)
 
 
 # Global scheduler instance

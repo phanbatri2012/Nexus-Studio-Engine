@@ -162,7 +162,7 @@ class FBCrossPosterUnitTests(unittest.TestCase):
         self.assertEqual(updated["original_description"], "Mô tả đầy đủ")
         self.assertEqual(updated["original_tags"], ["tag đầy đủ"])
 
-    @patch("nexus_engine.services.fb_crossposter_service._get_proxy_for_gpm_profile", return_value=None)
+    @patch("nexus_engine.services.fb_crossposter_service._get_proxy_for_gpm_profile", return_value="http://proxy:8080")
     @patch("nexus_engine.services.fb_crossposter_service._build_urllib_opener")
     def test_content_tags_are_resolved_in_one_batch(self, mock_build_opener, _mock_proxy):
         response = MagicMock()
@@ -192,7 +192,7 @@ class FBCrossPosterUnitTests(unittest.TestCase):
             ["Đồ họa 3D", "không hợp lệ"],
         )
 
-    @patch("nexus_engine.services.fb_crossposter_service._get_proxy_for_gpm_profile", return_value=None)
+    @patch("nexus_engine.services.fb_crossposter_service._get_proxy_for_gpm_profile", return_value="http://proxy:8080")
     @patch("nexus_engine.services.fb_crossposter_service._build_urllib_opener")
     def test_content_tag_lookup_failure_does_not_abort(self, mock_build_opener, _mock_proxy):
         mock_build_opener.return_value.open.side_effect = OSError("network down")
@@ -646,8 +646,9 @@ class FBCrossPosterUnitTests(unittest.TestCase):
             token,
         )
 
+    @patch("nexus_engine.services.fb_crossposter_service._get_proxy_for_gpm_profile", return_value="http://proxy:8080")
     @patch("urllib.request.build_opener")
-    def test_resumable_upload_protocol(self, mock_build_opener):
+    def test_resumable_upload_protocol(self, mock_build_opener, _mock_proxy):
         # Mock responses for start, transfer, finish, and separate thumbnail upload
         mock_opener = MagicMock()
         mock_build_opener.return_value = mock_opener
@@ -706,7 +707,7 @@ class FBCrossPosterUnitTests(unittest.TestCase):
             self.assertIn(b'name="source"', thumb_request.data)
             self.assertIn(b'name="is_preferred"', thumb_request.data)
 
-    @patch("nexus_engine.services.fb_crossposter_service._get_proxy_for_gpm_profile", return_value=None)
+    @patch("nexus_engine.services.fb_crossposter_service._get_proxy_for_gpm_profile", return_value="http://proxy:8080")
     @patch("nexus_engine.services.fb_crossposter_service._build_urllib_opener")
     def test_small_upload_sends_thumbnail_and_content_tags(
         self, mock_build_opener, _mock_proxy
@@ -806,7 +807,7 @@ class FBCrossPosterUnitTests(unittest.TestCase):
                 patch.object(db, "get_fb_crossposter_queue_item", return_value=dict(item)),
                 patch.object(db, "get_fb_crossposter_runtime_settings", return_value=settings),
                 patch.object(db, "update_fb_crossposter_queue_item") as update_item,
-                patch.object(fb_crossposter_service, "_get_proxy_for_gpm_profile", return_value=None),
+                patch.object(fb_crossposter_service, "_get_proxy_for_gpm_profile", return_value="http://proxy:8080"),
                 patch.object(fb_crossposter_service, "download_thumbnail", side_effect=save_thumb),
                 patch.object(
                     fb_crossposter_service,
@@ -925,7 +926,7 @@ class FBCrossPosterUnitTests(unittest.TestCase):
                 patch.object(db, "get_fb_crossposter_queue_item", side_effect=lambda _id: dict(state)),
                 patch.object(db, "get_fb_crossposter_runtime_settings", return_value=settings),
                 patch.object(db, "update_fb_crossposter_queue_item", side_effect=_mock_update) as update_item,
-                patch.object(fb_crossposter_service, "_get_proxy_for_gpm_profile", return_value=None),
+                patch.object(fb_crossposter_service, "_get_proxy_for_gpm_profile", return_value="http://proxy:8080"),
                 patch.object(fb_crossposter_service, "download_thumbnail", side_effect=save_thumb),
                 patch.object(
                     fb_crossposter_service,
@@ -951,7 +952,7 @@ class FBCrossPosterUnitTests(unittest.TestCase):
             self.assertIn("ffmpeg failed", error_updates[0]["error_message"])
             self.assertEqual(list(temp_path.iterdir()), [])
 
-    @patch("nexus_engine.services.fb_crossposter_service._get_proxy_for_gpm_profile", return_value=None)
+    @patch("nexus_engine.services.fb_crossposter_service._get_proxy_for_gpm_profile", return_value="http://proxy:8080")
     @patch("nexus_engine.services.fb_crossposter_service._build_urllib_opener")
     def test_existing_video_repair_updates_and_verifies_all_metadata(
         self, mock_build_opener, _mock_proxy
@@ -1279,6 +1280,11 @@ Câu chuyện về vị tướng quả cảm.
                     "status": "published",
                 },
             ),
+            patch.object(
+                fb_crossposter_service,
+                "_get_proxy_for_gpm_profile",
+                return_value="http://proxy:8080",
+            ),
             patch.object(fb_crossposter_service, "upload_video_to_facebook") as upload_mock,
         ):
             res = fb_crossposter_service.process_queue_item_jit(99)
@@ -1306,7 +1312,7 @@ Câu chuyện về vị tướng quả cảm.
         self.assertIn("6003209794830", tag_ids)  # Chiến tranh
         self.assertIn("từ khóa không có", skipped)
 
-    @patch("nexus_engine.services.fb_crossposter_service._get_proxy_for_gpm_profile", return_value=None)
+    @patch("nexus_engine.services.fb_crossposter_service._get_proxy_for_gpm_profile", return_value="http://proxy:8080")
     @patch("nexus_engine.services.fb_crossposter_service._build_urllib_opener")
     def test_upload_video_to_facebook_includes_custom_labels(self, mock_build_opener, _mock_proxy):
         response = MagicMock()
@@ -1350,7 +1356,7 @@ Câu chuyện về vị tướng quả cảm.
         self.assertFalse(fb_crossposter_service.is_transient_meta_error('{"error":{"code":190,"message":"Session has expired"}}', 400))
 
     @patch("time.sleep", return_value=None)
-    @patch("nexus_engine.services.fb_crossposter_service._get_proxy_for_gpm_profile", return_value=None)
+    @patch("nexus_engine.services.fb_crossposter_service._get_proxy_for_gpm_profile", return_value="http://proxy:8080")
     @patch("nexus_engine.services.fb_crossposter_service._build_urllib_opener")
     def test_upload_large_video_resumable_retries_transient_finish_error(self, mock_build_opener, _mock_proxy, _mock_sleep):
         # Setup mock responses:
@@ -1656,7 +1662,7 @@ Câu chuyện về vị tướng quả cảm.
                 "reconcile_fb_queue_item",
                 return_value={"status": "meta_scheduled", "fb_post_id": "scheduled_video"},
             ),
-            patch.object(fb_crossposter_service, "_get_proxy_for_gpm_profile", return_value=None),
+            patch.object(fb_crossposter_service, "_get_proxy_for_gpm_profile", return_value="http://proxy:8080"),
             patch.object(fb_crossposter_service, "_build_urllib_opener", return_value=opener),
             patch.object(
                 fb_crossposter_service,
@@ -1719,7 +1725,7 @@ Câu chuyện về vị tướng quả cảm.
         opener = MagicMock()
         opener.open.side_effect = http_error
         with (
-            patch.object(fb_crossposter_service, "_get_proxy_for_gpm_profile", return_value=None),
+            patch.object(fb_crossposter_service, "_get_proxy_for_gpm_profile", return_value="http://proxy:8080"),
             patch.object(fb_crossposter_service, "_build_urllib_opener", return_value=opener),
         ):
             res = fb_crossposter_service.delete_facebook_video("2516067995540325", "EAAToken")
@@ -1840,7 +1846,7 @@ Câu chuyện về vị tướng quả cảm.
 
         with (
             patch.object(db, "get_fb_crossposter_runtime_settings", return_value={"target_access_token": "token", "target_gpm_profile_id": ""}),
-            patch.object(fb_crossposter_service, "_get_proxy_for_gpm_profile", return_value=None),
+            patch.object(fb_crossposter_service, "_get_proxy_for_gpm_profile", return_value="http://proxy:8080"),
             patch.object(fb_crossposter_service, "_build_urllib_opener", return_value=opener),
             patch.object(fb_crossposter_service, "get_facebook_video_metadata", side_effect=[meta_before, meta_after]),
         ):
@@ -1971,7 +1977,7 @@ Câu chuyện về vị tướng quả cảm.
 
         with (
             patch.object(db, "get_fb_crossposter_runtime_settings", return_value={"target_access_token": "valid_token", "target_gpm_profile_id": ""}),
-            patch.object(fb_crossposter_service, "_get_proxy_for_gpm_profile", return_value=None),
+            patch.object(fb_crossposter_service, "_get_proxy_for_gpm_profile", return_value="http://proxy:8080"),
             patch.object(fb_crossposter_service, "_fetch_meta_page_posts_index", return_value=meta_feed),
         ):
             batch_res = fb_crossposter_service.reconcile_fb_queue(page_id, limit=10)
@@ -2018,6 +2024,11 @@ Câu chuyện về vị tướng quả cảm.
         }
 
         with (
+            patch.object(
+                fb_crossposter_service,
+                "_get_proxy_for_gpm_profile",
+                return_value="http://proxy:8080",
+            ),
             patch(
                 "nexus_engine.services.fb_reels_browser_service.read_meta_calendar_occupancy_via_gpm",
                 new=AsyncMock(return_value=snapshot),
@@ -2047,6 +2058,11 @@ Câu chuyện về vị tướng quả cảm.
             "publication_timezone": "Asia/Ho_Chi_Minh",
         }
         with (
+            patch.object(
+                fb_crossposter_service,
+                "_get_proxy_for_gpm_profile",
+                return_value="http://proxy:8080",
+            ),
             patch(
                 "nexus_engine.services.fb_reels_browser_service.read_meta_calendar_occupancy_via_gpm",
                 new=AsyncMock(side_effect=RuntimeError("calendar unavailable")),
@@ -2091,7 +2107,7 @@ Câu chuyện về vị tướng quả cảm.
         opener.open.return_value = response
 
         with (
-            patch.object(fb_crossposter_service, "_get_proxy_for_gpm_profile", return_value=None),
+            patch.object(fb_crossposter_service, "_get_proxy_for_gpm_profile", return_value="http://proxy:8080"),
             patch.object(fb_crossposter_service, "_build_urllib_opener", return_value=opener),
         ):
             fb_crossposter_service._fetch_meta_page_posts_index(

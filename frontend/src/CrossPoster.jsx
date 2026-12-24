@@ -15,6 +15,17 @@ const API_BASE = 'http://127.0.0.1:8080'
 const FB_STORAGE_KEY = 'NEXUS_FACEBOOK_PAGES'
 const LEGACY_FB_STORAGE_KEY = 'AUTOYT_FACEBOOK_PAGES'
 const META_FAILURE_STATES = new Set(['meta_failed', 'stalled', 'missing'])
+const FB_ERROR_HINTS = {
+  FB_PROXY_REQUIRED: 'GPM Profile chưa có proxy hợp lệ. Hãy cấu hình proxy riêng cho profile nguồn và Fanpage rồi thử lại.',
+  FB_JOB_ALREADY_ACTIVE: 'Video đã có một tác vụ Facebook đang chạy.',
+  FB_CHECKPOINT_PAUSED: 'Video đã được đưa về checkpoint an toàn và có thể tiếp tục.'
+}
+
+function facebookApiError(data, status) {
+  const code = data?.code || ''
+  return FB_ERROR_HINTS[code] || data?.detail || `HTTP ${status}`
+}
+
 const STATUS_LABELS = {
   pending: 'Chờ tới lượt',
   scheduled: 'Lịch chờ upload',
@@ -359,11 +370,23 @@ export default function CrossPoster({ subPath = '', segments = [] } = {}) {
       setQueueTotal(data.total || 0)
       setTotalPages(data.total_pages || 1)
       if (data.stats) setStats(data.stats)
+      return data
     } catch (err) {
       if (requestId !== queueRequestId.current) return
       console.error('Failed to load queue:', err)
     }
   }, [selectedPageId, page, pageSize, statusFilter, searchQuery])
+
+  const pollFbQueueItem = useCallback(async (itemId) => {
+    const maxAttempts = 20
+    for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+      await new Promise(resolve => window.setTimeout(resolve, 1500))
+      const data = await loadQueue(selectedPageId)
+      const item = (data?.items || []).find(candidate => candidate.id === itemId)
+      if (!item || !item.active_job_id) return item
+    }
+    return null
+  }, [loadQueue, selectedPageId])
 
   // Check Batch Pre-Scheduler Status
   const checkPreScheduleStatus = useCallback(async () => {
@@ -758,10 +781,10 @@ export default function CrossPoster({ subPath = '', segments = [] } = {}) {
         method: 'POST'
       })
       const data = await res.json()
-      if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`)
+      if (!res.ok) throw new Error(facebookApiError(data, res.status))
       setMessage(data.message || `Meta đã tiếp nhận video #${itemId}.`)
       setMessageType('success')
-      loadQueue(selectedPageId)
+      await pollFbQueueItem(itemId)
     } catch (err) {
       setMessage(`❌ Lỗi đăng video #${itemId}: ${err.message}`)
       setMessageType('error')
@@ -916,13 +939,13 @@ export default function CrossPoster({ subPath = '', segments = [] } = {}) {
         method: 'POST'
       })
       const data = await res.json()
-      if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`)
+      if (!res.ok) throw new Error(facebookApiError(data, res.status))
       setMessage(data.message || `Đã tiếp tục video #${itemId}.`)
       setMessageType('success')
       if (checkpointModalItem && checkpointModalItem.id === itemId) {
         setCheckpointModalItem(null)
       }
-      loadQueue(selectedPageId)
+      await pollFbQueueItem(itemId)
     } catch (err) {
       setMessage(`❌ Lỗi tiếp tục video #${itemId}: ${err.message}`)
       setMessageType('error')

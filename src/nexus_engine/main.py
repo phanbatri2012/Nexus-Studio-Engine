@@ -6835,6 +6835,12 @@ def resume_background_jobs() -> None:
             "Đã đưa %d lịch Facebook local-only ngoài cửa sổ Meta về hàng đợi.",
             reset_fb_schedules["reset_count"],
         )
+    adopted_fb_claims = db.adopt_active_fb_crosspost_claims()
+    if adopted_fb_claims:
+        logger.info(
+            "Đã khôi phục ownership cho %d job Facebook đang hoạt động.",
+            adopted_fb_claims,
+        )
     paused_fb_checkpoints = db.pause_interrupted_fb_queue_checkpoints()
     if paused_fb_checkpoints:
         logger.info(
@@ -8877,6 +8883,69 @@ def _run_muse_auto_login_cycle() -> dict:
 def _handle_production_job_error(job: dict, exc: Exception) -> None:
     safe_error = security_logging.redact_sensitive(str(exc))
     workflow = db.get_youtube_publish_workflow_by_job(job["id"])
+    if str(job.get("job_type") or "") == "fb_crosspost":
+        payload = job.get("payload") or {}
+        item_id = int(payload.get("item_id") or 0)
+        if item_id and isinstance(
+            exc,
+            (
+                fb_crossposter_service.FBProxyRequiredError,
+                channel_scanner_service.BrowserAutomationBlocked,
+                channel_scanner_service.BrowserAutomationTemporarilyUnavailable,
+            ),
+        ):
+            fb_crossposter_service.pause_fb_browser_checkpoint(
+                item_id,
+                exc,
+                sys_job_id=str(job["id"]),
+            )
+            return
+
+        error_id = str(getattr(exc, "error_id", "") or uuid.uuid4().hex)
+        error_code = str(
+            getattr(exc, "code", "") or "FB_CROSSPOST_FAILED"
+        )
+        retryable = bool(getattr(exc, "retryable", False))
+        if item_id:
+            current_item = db.get_fb_crossposter_queue_item(item_id) or {}
+            if str(current_item.get("status") or "") != "checkpoint_paused":
+                db.update_fb_crossposter_queue_item(item_id, {
+                    "status": "error",
+                    "can_resume": 0,
+                    "error_message": safe_error,
+                    "meta_error_message": safe_error,
+                    "last_error_id": error_id,
+                    "error_code": error_code,
+                    "error_retryable": 1 if retryable else 0,
+                })
+        terminal_status = "canceled" if isinstance(exc, VideoJobCanceled) else "error"
+        db.update_system_job(
+            job["id"],
+            status=terminal_status,
+            progress=(
+                "Đã dừng đăng Facebook theo yêu cầu"
+                if terminal_status == "canceled"
+                else "Tác vụ đăng Facebook thất bại"
+            ),
+            result_json={
+                "error_id": error_id,
+                "error_code": error_code,
+                "retryable": retryable,
+                "item_id": item_id,
+            },
+            error=safe_error,
+            cancel_requested=0,
+            finished_at=db.utc_now(),
+        )
+        if item_id:
+            db.release_fb_crosspost_claim(
+                item_id,
+                str(job["id"]),
+                error_id=error_id,
+                error_code=error_code,
+                retryable=retryable,
+            )
+        return
     if isinstance(exc, VideoJobCanceled):
         if workflow:
             db.update_youtube_publish_workflow(
@@ -9814,11 +9883,37 @@ def _execute_fb_crosspost_job(job: dict) -> None:
         db.update_system_job(job["id"], status="completed", progress="Không tìm thấy item_id trong payload.")
         return
 
-    fb_crossposter_service.process_queue_item_jit(
-        item_id=item_id,
-        parent_task_id=task_id,
-        sys_job_id=job["id"],
-    )
+    operation = str(payload.get("operation") or "publish").strip()
+    publish_now = bool(payload.get("publish_now"))
+    try:
+        if operation == "publish_existing":
+            fb_crossposter_service.publish_existing_meta_video_now(item_id)
+            db.update_system_job(
+                job["id"],
+                status="completed",
+                progress="Meta đã xác nhận video được phát hành",
+                error="",
+                finished_at=db.utc_now(),
+            )
+        elif operation == "resume":
+            fb_crossposter_service.resume_fb_crossposter_queue_item(
+                item_id,
+                sys_job_id=job["id"],
+                publish_now=publish_now,
+            )
+        else:
+            fb_crossposter_service.process_queue_item_jit(
+                item_id=item_id,
+                parent_task_id=task_id,
+                sys_job_id=job["id"],
+                publish_now=publish_now,
+            )
+    finally:
+        current_job = db.get_system_job(str(job["id"])) or {}
+        if str(current_job.get("status") or "") in {
+            "completed", "error", "failed", "canceled"
+        }:
+            db.release_fb_crosspost_claim(item_id, str(job["id"]))
 
 
 def _execute_fb_crosspost_sync_job(job: dict) -> None:
@@ -9841,8 +9936,11 @@ def _execute_fb_crosspost_sync_job(job: dict) -> None:
 
 
 _BROWSER_WAITING_CHECK_INTERVAL_SECONDS = 5.0
+_FB_ORPHAN_RECONCILE_INTERVAL_SECONDS = 60.0
+_FB_ORPHAN_STALE_SECONDS = 5 * 60
 _browser_waiting_check_lock = threading.Lock()
 _browser_waiting_last_check_at = 0.0
+_fb_orphan_last_check_at = 0.0
 
 
 def _browser_cdp_blocked_error(error: str) -> bool:
@@ -9918,7 +10016,7 @@ def _recover_legacy_browser_cdp_blocked_jobs() -> int:
 
 def _resume_browser_waiting_publish_jobs() -> None:
     """Resume safe paused uploads once their assigned profile becomes CDP-ready."""
-    global _browser_waiting_last_check_at
+    global _browser_waiting_last_check_at, _fb_orphan_last_check_at
     now = time.monotonic()
     if now - _browser_waiting_last_check_at < _BROWSER_WAITING_CHECK_INTERVAL_SECONDS:
         return
@@ -9926,6 +10024,17 @@ def _resume_browser_waiting_publish_jobs() -> None:
         return
     try:
         _browser_waiting_last_check_at = now
+        if now - _fb_orphan_last_check_at >= _FB_ORPHAN_RECONCILE_INTERVAL_SECONDS:
+            db.adopt_active_fb_crosspost_claims()
+            paused_orphans = db.pause_interrupted_fb_queue_checkpoints(
+                stale_after_seconds=_FB_ORPHAN_STALE_SECONDS
+            )
+            if paused_orphans:
+                logger.warning(
+                    "Đã tạm dừng %d Facebook queue item mồ côi trước Meta.",
+                    paused_orphans,
+                )
+            _fb_orphan_last_check_at = now
         for job_type in ("youtube_publish", "youtube_upload"):
             for job in db.list_system_jobs(limit=500, job_type=job_type):
                 result = dict(job.get("result") or {})
@@ -19703,10 +19812,7 @@ def test_fb_crossposter_connection(payload: FBCrossPosterTestPayload):
         )
         return result
     except Exception as exc:
-        raise HTTPException(
-            status_code=400,
-            detail=security_logging.redact_sensitive(exc),
-        )
+        return _fb_crossposter_error_response(exc, status_code=400)
 
 
 @app.post("/api/fb-crossposter/extract-token")
@@ -19896,31 +20002,67 @@ def reconcile_fb_crossposter_meta(
     return result
 
 
+def _fb_crossposter_error_response(
+    exc: Exception,
+    *,
+    status_code: int = 409,
+) -> JSONResponse:
+    safe_error = security_logging.redact_sensitive(exc)
+    error_id = str(getattr(exc, "error_id", "") or uuid.uuid4().hex)
+    error_code = str(
+        getattr(exc, "code", "") or "FB_CROSSPOST_ERROR"
+    )
+    return JSONResponse(
+        status_code=status_code,
+        content={
+            "detail": safe_error,
+            "code": error_code,
+            "error_id": error_id,
+            "retryable": bool(getattr(exc, "retryable", False)),
+        },
+        headers={"Cache-Control": "no-store"},
+    )
+
+
 @app.post("/api/fb-crossposter/queue/{item_id}/publish-now")
 def publish_fb_crossposter_item_now(item_id: int):
-    """Publish an existing Meta video or upload a new queue item immediately."""
+    """Enqueue publishing and return immediately with durable job ownership."""
     try:
         item = db.get_fb_crossposter_queue_item(item_id)
         if not item:
-            raise ValueError(f"Không tìm thấy video ID #{item_id} trong hàng đợi")
-        if str(item.get("fb_post_id") or "").strip():
-            result = fb_crossposter_service.publish_existing_meta_video_now(item_id)
-        else:
-            result = fb_crossposter_service.process_queue_item_jit(item_id, publish_now=True)
-        item = db.get_fb_crossposter_queue_item(item_id)
-        target_page_id = (item and item.get("target_page_id")) or ""
-        stats = db.get_fb_crossposter_stats(target_page_id)
-        return {
+            return _fb_crossposter_error_response(
+                ValueError(f"Không tìm thấy video ID #{item_id} trong hàng đợi"),
+                status_code=404,
+            )
+        operation = (
+            "publish_existing"
+            if str(item.get("fb_post_id") or "").strip()
+            else "publish"
+        )
+        result = fb_crossposter_service.enqueue_fb_crosspost_job(
+            item_id,
+            operation=operation,
+            publish_now=True,
+        )
+        _kick_publish_queue()
+        job = result.get("job") or {}
+        return JSONResponse(status_code=202, content={
             "success": True,
-            "result": result,
-            "stats": stats,
+            "result": {
+                "status": result.get("status"),
+                "system_job_id": job.get("id"),
+                "created": bool(result.get("created")),
+            },
+            "item": db.get_fb_crossposter_queue_item(item_id),
+            "stats": db.get_fb_crossposter_stats(str(item.get("target_page_id") or "")),
             "message": (
-                f"Meta đã tiếp nhận video với trạng thái {result.get('status')} "
-                f"(Meta Video ID: {result.get('fb_post_id') or result.get('video_id')})"
+                "Đã đưa tác vụ đăng Facebook vào hàng đợi."
+                if result.get("created")
+                else "Video đã có một tác vụ Facebook đang hoạt động."
             ),
-        }
+        })
     except Exception as exc:
-        raise HTTPException(status_code=500, detail=str(exc))
+        return _fb_crossposter_error_response(exc)
 
 
 @app.post("/api/fb-crossposter/queue/{item_id}/sync-meta")
@@ -19997,22 +20139,34 @@ def repair_fb_crossposter_item(item_id: int):
 
 @app.post("/api/fb-crossposter/queue/{item_id}/resume")
 def resume_fb_crossposter_item(item_id: int):
-    """Resume execution of a queue item paused at a checkpoint."""
+    """Enqueue execution of a queue item paused at a checkpoint."""
     try:
         item = db.get_fb_crossposter_queue_item(item_id)
         if not item:
-            raise HTTPException(status_code=404, detail="Không tìm thấy video")
-        result = fb_crossposter_service.resume_fb_crossposter_queue_item(item_id)
+            return _fb_crossposter_error_response(
+                ValueError("Không tìm thấy video"), status_code=404
+            )
+        result = fb_crossposter_service.enqueue_fb_crosspost_job(
+            item_id,
+            operation="resume",
+            publish_now=False,
+        )
+        _kick_publish_queue()
+        job = result.get("job") or {}
         target_page_id = item.get("target_page_id") or ""
-        return {
+        return JSONResponse(status_code=202, content={
             "success": True,
-            "result": result,
+            "result": {
+                "status": result.get("status"),
+                "system_job_id": job.get("id"),
+                "created": bool(result.get("created")),
+            },
             "item": db.get_fb_crossposter_queue_item(item_id),
             "stats": db.get_fb_crossposter_stats(target_page_id),
-            "message": f"Đã tiếp tục tiến trình đăng từ Checkpoint: {result.get('status')}",
-        }
+            "message": "Đã đưa tác vụ tiếp tục từ checkpoint vào hàng đợi.",
+        })
     except Exception as exc:
-        raise HTTPException(status_code=500, detail=str(exc)) from exc
+        return _fb_crossposter_error_response(exc)
 
 
 @app.post("/api/fb-crossposter/queue/{item_id}/reset-checkpoint")
@@ -20058,7 +20212,7 @@ def get_fb_crossposter_item_checkpoint(item_id: int):
 
 @app.post("/api/fb-crossposter/queue/resume-all-paused")
 def resume_all_paused_fb_items(page_id: str = Query(default="")):
-    """Resume all items currently in checkpoint_paused state for a Fanpage."""
+    """Enqueue all currently paused items for one Fanpage."""
     try:
         queue_data = db.get_fb_crossposter_queue(target_page_id=page_id, status="checkpoint_paused", page_size=200)
         items = queue_data.get("items", [])
@@ -20066,20 +20220,28 @@ def resume_all_paused_fb_items(page_id: str = Query(default="")):
         errors = []
         for it in items:
             try:
-                fb_crossposter_service.resume_fb_crossposter_queue_item(it["id"])
+                fb_crossposter_service.enqueue_fb_crosspost_job(
+                    int(it["id"]), operation="resume", publish_now=False
+                )
                 resumed_count += 1
             except Exception as e:
-                errors.append(f"#{it['id']}: {e}")
-        return {
+                errors.append({
+                    "item_id": int(it["id"]),
+                    "code": str(getattr(e, "code", "") or "FB_CROSSPOST_ERROR"),
+                    "detail": security_logging.redact_sensitive(e),
+                })
+        if resumed_count:
+            _kick_publish_queue()
+        return JSONResponse(status_code=202, content={
             "success": True,
             "resumed_count": resumed_count,
             "total_paused": len(items),
             "errors": errors,
             "stats": db.get_fb_crossposter_stats(page_id),
             "message": f"Đã tiếp tục xử lý {resumed_count}/{len(items)} video bị tạm dừng",
-        }
+        })
     except Exception as exc:
-        raise HTTPException(status_code=500, detail=str(exc)) from exc
+        return _fb_crossposter_error_response(exc)
 
 
 @app.get("/api/fb-crossposter/screenshot/{filename}")
