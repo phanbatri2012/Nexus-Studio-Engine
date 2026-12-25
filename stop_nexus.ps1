@@ -317,7 +317,6 @@ try {
     if ($ownedVieNeuService) {
         $null = $rootIds.Add([int]$ownedVieNeuService.process_id)
     }
-
     # 1. Listeners on service ports: 8080 (backend), 5173 (frontend), 8011 (omnivoice)
     foreach ($port in $servicePorts) {
         foreach ($listenerId in Get-ListeningProcessIds $port) {

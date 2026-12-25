@@ -120,6 +120,8 @@ export default function ChannelManager({
     auto_comment: true
   })
   const [isAddingFbPage, setIsAddingFbPage] = useState(false)
+  const [editingFacebookPageId, setEditingFacebookPageId] = useState('')
+  const [editingFacebookProfileId, setEditingFacebookProfileId] = useState('')
 
   // TikTok Accounts States
   const [tiktokAccounts, setTiktokAccounts] = useState(() => {
@@ -923,6 +925,63 @@ export default function ChannelManager({
     setMessage('✅ Đã xóa liên kết Fanpage Facebook.')
   }
 
+  const beginFacebookProfileEdit = page => {
+    setEditingFacebookPageId(page.id)
+    setEditingFacebookProfileId(page.gpm_profile_id || '')
+  }
+
+  const cancelFacebookProfileEdit = () => {
+    setEditingFacebookPageId('')
+    setEditingFacebookProfileId('')
+  }
+
+  const saveFacebookProfileEdit = async page => {
+    const selectedGpm = gpmProfiles.find(profile => profile.id === editingFacebookProfileId)
+    if (!selectedGpm) {
+      setMessage('❌ Hãy chọn một Profile GPM hợp lệ trước khi lưu.')
+      return
+    }
+
+    setGpmBusy(true)
+    try {
+      // Keep the encrypted Page Access Token in the backend; never send it back to the browser.
+      if (page.page_id && !String(page.page_id).startsWith('PAGE_')) {
+        const response = await fetch(
+          `${API_BASE}/api/fb-crossposter/settings?page_id=${encodeURIComponent(page.page_id)}`,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              target_fb_page_id: page.page_id,
+              target_fb_page_name: page.name || page.page_id,
+              target_gpm_profile_id: selectedGpm.id
+            })
+          }
+        )
+        const data = await response.json().catch(() => ({}))
+        if (!response.ok) throw new Error(data.detail || `HTTP ${response.status}`)
+      }
+
+      setFacebookPages(prev => prev.map(item => (
+        item.id === page.id
+          ? {
+              ...item,
+              gpm_profile_id: selectedGpm.id,
+              gpm_profile_name: selectedGpm.name || selectedGpm.id,
+              gpm_proxy_info: selectedGpm.proxy_display || 'Direct',
+              gpm_proxy_configured: Boolean(selectedGpm.proxy_configured)
+            }
+          : item
+      )))
+      cancelFacebookProfileEdit()
+      setMessage(`✅ Đã đổi Fanpage "${page.name}" sang Profile GPM "${selectedGpm.name || selectedGpm.id}".`)
+    } catch (error) {
+      setMessage(`❌ Không thể đổi Profile GPM: ${error.message}`)
+    } finally {
+      setGpmBusy(false)
+    }
+  }
+
   const openFacebookInGpm = async (gpmProfileId) => {
     if (!gpmProfileId) return
     setGpmBusy(true)
@@ -1063,7 +1122,6 @@ export default function ChannelManager({
 
     const collisions = []
     if (ytCount > 1) collisions.push(`${ytCount} YouTube`)
-    if (fbCount > 1) collisions.push(`${fbCount} Facebook`)
     if (ttCount > 1) collisions.push(`${ttCount} TikTok`)
 
     const activePlatforms = []
@@ -1084,6 +1142,10 @@ export default function ChannelManager({
       statusType = 'isolated'
       statusText = '🟢 Cô lập YouTube (1:1)'
       tooltip = `Profile riêng cho kênh YouTube: ${ytAssigned[0].title}`
+    } else if (fbCount > 1) {
+      statusType = 'shared-safe'
+      statusText = `✅ Dùng chung ${fbCount} Fanpage`
+      tooltip = `Nhiều Fanpage Facebook dùng chung Profile GPM: ${fbAssigned.map(f => f.name).join(', ')}`
     } else if (fbCount === 1) {
       statusType = 'isolated'
       statusText = '🟢 Cô lập Facebook (1:1)'
@@ -1104,22 +1166,21 @@ export default function ChannelManager({
     if (currentPlatform !== 'youtube' && usage.ytCount > 0) {
       notes.push(`YT: ${usage.ytAssigned[0].title}`)
     }
-    if (currentPlatform !== 'facebook' && usage.fbCount > 0) {
-      notes.push(`FB: ${usage.fbAssigned[0].name}`)
+    if (usage.fbCount > 0) {
+      notes.push(`FB: ${usage.fbAssigned.map(f => f.name).join(', ')}`)
     }
     if (currentPlatform !== 'tiktok' && usage.ttCount > 0) {
       notes.push(`TikTok: ${usage.ttAssigned[0].handle}`)
     }
 
     let extra = ''
-    if (notes.length > 0) {
-      extra = ` [✅ Dùng chung: ${notes.join(', ')}]`
-    } else if (
+    if (
       (currentPlatform === 'youtube' && usage.ytCount > 0) ||
-      (currentPlatform === 'facebook' && usage.fbCount > 0) ||
       (currentPlatform === 'tiktok' && usage.ttCount > 0)
     ) {
       extra = ` [⚠️ Đang gán kênh cùng nền tảng]`
+    } else if (notes.length > 0) {
+      extra = ` [✅ Dùng chung: ${notes.join(', ')}]`
     }
 
     return `${profile.name} ${profile.proxy_display ? `[Proxy: ${profile.proxy_display}]` : '[No Proxy]'}${extra}`
@@ -2161,6 +2222,51 @@ export default function ChannelManager({
                     </div>
 
                     <div className="fb-card-actions">
+                      {editingFacebookPageId === page.id ? (
+                        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, width: '100%' }}>
+                          <select
+                            className="version-select"
+                            style={{ flex: '1 1 220px', minWidth: 180 }}
+                            value={editingFacebookProfileId}
+                            onChange={event => setEditingFacebookProfileId(event.target.value)}
+                            disabled={gpmBusy}
+                            aria-label={`Profile GPM mới cho ${page.name}`}
+                          >
+                            <option value="">-- Chọn Profile GPM --</option>
+                            {gpmProfiles.map(profile => (
+                              <option key={profile.id} value={profile.id}>
+                                {getProfileDropdownLabel(profile, 'facebook')}
+                              </option>
+                            ))}
+                          </select>
+                          <button
+                            className="btn-save"
+                            type="button"
+                            disabled={gpmBusy || !editingFacebookProfileId}
+                            onClick={() => saveFacebookProfileEdit(page)}
+                          >
+                            💾 Lưu
+                          </button>
+                          <button
+                            className="btn-secondary"
+                            type="button"
+                            disabled={gpmBusy}
+                            onClick={cancelFacebookProfileEdit}
+                          >
+                            Hủy
+                          </button>
+                        </div>
+                      ) : (
+                        <button
+                          className="btn-secondary"
+                          type="button"
+                          disabled={gpmBusy}
+                          onClick={() => beginFacebookProfileEdit(page)}
+                          title="Đổi profile GPM được gán cho Fanpage này"
+                        >
+                          ✏️ Sửa Profile GPM
+                        </button>
+                      )}
                       <button
                         className="btn-run"
                         type="button"

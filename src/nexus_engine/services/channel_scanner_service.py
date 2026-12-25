@@ -160,7 +160,11 @@ def inspect_profile_browser_readiness(profile_id: str) -> dict[str, Any]:
     return result
 
 
-def ensure_profile_automation_ready(profile_id: str) -> dict[str, Any]:
+def ensure_profile_automation_ready(
+    profile_id: str,
+    *,
+    skip_proxy_check: bool = False,
+) -> dict[str, Any]:
     """Start a closed profile once, or classify why an existing process cannot be used."""
     readiness = inspect_profile_browser_readiness(profile_id)
     state = readiness["state"]
@@ -187,7 +191,11 @@ def ensure_profile_automation_ready(profile_id: str) -> dict[str, Any]:
             raise BrowserAutomationBlocked(refreshed)
         port = launch_info.get("port")
     else:
-        launch_info = start_gpm_profile(parsed["id"], require_cdp=True)
+        launch_info = start_gpm_profile(
+            parsed["id"],
+            require_cdp=True,
+            skip_proxy_check=skip_proxy_check,
+        )
         if launch_info.get("already_running_no_cdp"):
             raise BrowserAutomationBlocked(inspect_profile_browser_readiness(profile_id))
         if launch_info.get("already_running_cdp_unreachable"):
@@ -672,11 +680,17 @@ async def channel_browser_session(
     profile_id: str,
     target_url: str = "",
     timeout_seconds: float | None = None,
+    *,
+    skip_proxy_check: bool = False,
 ) -> AsyncGenerator[Any, None]:
     """Open a serialized CDP session without closing or restarting the browser."""
     parsed = parse_profile_target(profile_id)
     async with profile_browser_operation(parsed["id"]):
-        await asyncio.to_thread(ensure_profile_automation_ready, parsed["id"])
+        await asyncio.to_thread(
+            ensure_profile_automation_ready,
+            parsed["id"],
+            skip_proxy_check=skip_proxy_check,
+        )
         if parsed["type"] == "local":
             async with local_browser_session(
                 parsed["browser_key"],
@@ -685,7 +699,10 @@ async def channel_browser_session(
             ) as (context, browser):
                 yield context, browser, parsed
         else:
-            async with gpm_browser_session(parsed["id"]) as (context, browser):
+            async with gpm_browser_session(
+                parsed["id"],
+                skip_proxy_check=skip_proxy_check,
+            ) as (context, browser):
                 yield context, browser, parsed
 
 

@@ -26,7 +26,7 @@ from collections import Counter, defaultdict
 from typing import Any, Iterable
 from zoneinfo import ZoneInfo
 
-from nexus_engine.services import competitor_radar, database as db, security_logging
+from nexus_engine.services import competitor_radar, database as db, gpm_service, security_logging
 from nexus_engine.services import youtube_comments
 from nexus_engine.services.proxy_utils import create_proxy_opener, parse_proxy_url
 
@@ -36,6 +36,14 @@ logger = logging.getLogger(__name__)
 YOUTUBE_API_BASE = "https://www.googleapis.com/youtube/v3"
 FORMULA_VERSION = "niche-opportunity-v1"
 JOB_DEADLINE_SECONDS = 15 * 60
+PREFLIGHT_BUDGET_SECONDS = 60
+DISCOVERY_BUDGET_SECONDS = 5 * 60
+VERIFICATION_BUDGET_SECONDS = 7 * 60
+FINALIZATION_RESERVE_SECONDS = 2 * 60
+CHANNEL_VERIFICATION_BUDGET_SECONDS = 45
+VERIFICATION_METADATA_RESERVE_SECONDS = 60
+PERSISTENCE_RESERVE_SECONDS = 10
+MAX_AMBIGUOUS_WATCH_PAGES = 3
 HTTP_TIMEOUT_SECONDS = 20
 MAX_HTTP_RETRIES = 2
 MAX_RESPONSE_BYTES = 5 * 1024 * 1024
@@ -72,7 +80,18 @@ _active_scans: set[str] = set()
 
 
 class NicheV2Error(RuntimeError):
-    pass
+    def __init__(
+        self,
+        message: str,
+        *,
+        code: str = "niche_error",
+        retryable: bool = False,
+        stage: str = "",
+    ) -> None:
+        self.code = re.sub(r"[^A-Za-z0-9_.-]", "_", str(code or "niche_error"))[:80]
+        self.retryable = bool(retryable)
+        self.stage = str(stage or "")[:80]
+        super().__init__(str(message))
 
 
 class UpstreamAPIError(NicheV2Error):
@@ -93,7 +112,10 @@ class UpstreamAPIError(NicheV2Error):
         status_text = f"HTTP {self.status}" if self.status else self.reason
         super().__init__(
             f"YouTube Data API {self.endpoint} không khả dụng sau "
-            f"{self.attempts} lần thử ({status_text}; {self.reason})."
+            f"{self.attempts} lần thử ({status_text}; {self.reason}).",
+            code=self.reason,
+            retryable=self.retryable,
+            stage="source_discovery",
         )
 
     def warning(self, *, source_type: str, source_key: str) -> dict:
@@ -108,7 +130,18 @@ class UpstreamAPIError(NicheV2Error):
 
 
 class ScanCanceled(NicheV2Error):
-    pass
+    def __init__(self, message: str = "Scan đã được hủy theo yêu cầu.") -> None:
+        super().__init__(message, code="cancelled", retryable=True)
+
+
+class ScanDeadlineExceeded(NicheV2Error):
+    def __init__(self, *, stage: str = "") -> None:
+        super().__init__(
+            "Niche Research đã vượt deadline 15 phút.",
+            code="deadline_exceeded",
+            retryable=True,
+            stage=stage,
+        )
 
 
 def _connect(*, immediate: bool = False) -> sqlite3.Connection:
@@ -396,7 +429,8 @@ def _decode_scan(row: sqlite3.Row | None) -> dict | None:
         ("small_channel_max_subscribers", "smallChannelMaxSubscribers"),
         ("analytics_mode", "analyticsMode"), ("formula_version", "formulaVersion"),
         ("quota_reserved", "quotaReserved"), ("quota_spent", "quotaSpent"),
-        ("failure_code", "failureCode"),
+        ("failure_code", "failureCode"), ("failed_stage", "failedStage"),
+        ("completion_kind", "completionKind"),
         ("started_at", "startedAt"), ("finished_at", "finishedAt"),
         ("expires_at", "expiresAt"), ("created_at", "createdAt"), ("updated_at", "updatedAt"),
     ):
@@ -840,20 +874,107 @@ def _release_quota(scan_id: str) -> None:
         conn.close()
 
 
+def _proxy_endpoint(raw_proxy: Any) -> tuple[str, str, int] | None:
+    normalized = parse_proxy_url(str(raw_proxy or ""))
+    if not normalized:
+        return None
+    try:
+        parsed = urllib.parse.urlsplit(normalized)
+        if not parsed.hostname or not parsed.port:
+            return None
+        return parsed.scheme.casefold(), parsed.hostname.casefold(), int(parsed.port)
+    except ValueError:
+        return None
+
+
+def _gpm_proxy_value(profile: dict) -> str:
+    for key in ("raw_proxy", "proxy"):
+        value = profile.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+        if isinstance(value, dict):
+            host = str(value.get("host") or value.get("ip") or "").strip()
+            port = str(value.get("port") or "").strip()
+            user = str(value.get("username") or value.get("user") or "").strip()
+            password = str(value.get("password") or value.get("pass") or "").strip()
+            if host and port:
+                return ":".join(part for part in (host, port, user, password) if part)
+    host = str(profile.get("proxy_host") or profile.get("proxy_ip") or "").strip()
+    port = str(profile.get("proxy_port") or "").strip()
+    user = str(profile.get("proxy_user") or profile.get("proxy_username") or "").strip()
+    password = str(profile.get("proxy_password") or "").strip()
+    return ":".join(part for part in (host, port, user, password) if part) if host and port else ""
+
+
+def _probe_preflight(channel: dict) -> dict[str, dict]:
+    proxy = str(channel.get("gpm_proxy_info") or "").strip()
+    profile_id = str(channel.get("gpm_profile_id") or "").strip()
+    proxy_status = {"status": "unavailable", "required": True, "reason": "proxy_not_configured"}
+    gpm_status = {"status": "unavailable", "required": True, "reason": "gpm_profile_not_configured"}
+    oauth_status = {"status": "unavailable", "required": True, "reason": "oauth_not_connected"}
+
+    proxy_endpoint = _proxy_endpoint(proxy)
+    if proxy_endpoint:
+        try:
+            opener = create_proxy_opener(proxy, require_proxy=True)
+            request = urllib.request.Request(
+                "https://www.youtube.com/generate_204",
+                headers={"Accept": "*/*", "User-Agent": "Nexus-Niche-Preflight/1.0"},
+            )
+            with opener.open(request, timeout=10) as response:
+                response.read(1)
+            proxy_status = {"status": "complete", "required": True, "reason": ""}
+        except Exception:
+            proxy_status["reason"] = "proxy_probe_failed"
+
+    if profile_id:
+        try:
+            profile = gpm_service.get_gpm_profile_detail(profile_id)
+            profile_endpoint = _proxy_endpoint(_gpm_proxy_value(profile))
+            if not profile_endpoint:
+                gpm_status["reason"] = "gpm_profile_proxy_missing"
+            elif proxy_endpoint and profile_endpoint[1:] == proxy_endpoint[1:]:
+                gpm_status = {"status": "complete", "required": True, "reason": ""}
+            else:
+                gpm_status["reason"] = "gpm_proxy_mismatch"
+        except Exception:
+            gpm_status["reason"] = "gpm_profile_unavailable"
+
+    scope = str(channel.get("scope") or "")
+    scope_ready = any(
+        value.startswith("https://www.googleapis.com/auth/youtube")
+        for value in re.split(r"[\s,]+", scope.strip())
+        if value
+    )
+    token_configured = str(channel.get("status") or "") == "connected" and bool(
+        channel.get("access_token_encrypted") or channel.get("refresh_token_encrypted")
+    )
+    if not scope_ready:
+        oauth_status["reason"] = "youtube_scope_missing"
+    elif token_configured and proxy_status["status"] == "complete":
+        try:
+            youtube_comments.access_token_for_channel(
+                channel,
+                _persist_refreshed_token,
+                proxy=proxy,
+            )
+            oauth_status = {"status": "complete", "required": True, "reason": ""}
+        except Exception:
+            oauth_status["reason"] = "oauth_refresh_failed"
+
+    return {"oauth": oauth_status, "proxy": proxy_status, "gpm": gpm_status}
+
+
 def capabilities(channel_id: int) -> dict:
     channel = db.get_youtube_channel(int(channel_id), include_tokens=True)
     if not channel:
         raise NicheV2Error("Không tìm thấy kênh YouTube.")
-    oauth_ready = str(channel.get("status") or "") == "connected" and bool(
-        channel.get("access_token_encrypted") or channel.get("refresh_token_encrypted")
-    )
+    preflight = _probe_preflight(channel)
     try:
         _credential_key(channel)
         credential_ready = True
     except NicheV2Error:
         credential_ready = False
-    proxy_ready = bool(parse_proxy_url(str(channel.get("gpm_proxy_info") or "")))
-    gpm_ready = bool(str(channel.get("gpm_profile_id") or "").strip())
     settings = get_settings()
     quota = quota_status(int(channel_id)) if credential_ready else {
         "period": _quota_period(), "usedUnits": 0, "reservedUnits": 0,
@@ -869,15 +990,23 @@ def capabilities(channel_id: int) -> dict:
     }
     return {
         "channelId": int(channel_id),
-        "oauth": {
-            "status": "complete" if oauth_ready and credential_ready else "unavailable",
-            "required": True,
+        "oauth": preflight["oauth"] if credential_ready else {
+            "status": "unavailable", "required": True, "reason": "oauth_client_identity_missing"
         },
-        "proxy": {"status": "complete" if proxy_ready else "unavailable", "required": True},
-        "gpm": {"status": "complete" if gpm_ready else "unavailable", "required": True},
+        "proxy": preflight["proxy"],
+        "gpm": preflight["gpm"],
         "youtubeData": {
-            "status": "complete" if oauth_ready and credential_ready and proxy_ready else "unavailable",
+            "status": "complete" if (
+                credential_ready
+                and preflight["oauth"]["status"] == "complete"
+                and preflight["proxy"]["status"] == "complete"
+            ) else "unavailable",
             "required": True,
+            "reason": "" if (
+                credential_ready
+                and preflight["oauth"]["status"] == "complete"
+                and preflight["proxy"]["status"] == "complete"
+            ) else "youtube_data_preflight_failed",
         },
         "analytics": {
             "status": "complete" if settings["analyticsApproved"] else "basic",
@@ -892,8 +1021,14 @@ def capabilities(channel_id: int) -> dict:
             "channels": MAX_CHANNELS,
             "uploadsPerChannelFormat": MAX_UPLOADS_PER_CHANNEL_FORMAT,
             "deadlineSeconds": JOB_DEADLINE_SECONDS,
+            "formatsPerScan": 1,
+            "preflightBudgetSeconds": PREFLIGHT_BUDGET_SECONDS,
+            "discoveryBudgetSeconds": DISCOVERY_BUDGET_SECONDS,
+            "verificationBudgetSeconds": VERIFICATION_BUDGET_SECONDS,
+            "finalizationReserveSeconds": FINALIZATION_RESERVE_SECONDS,
             "httpRetries": MAX_HTTP_RETRIES,
         },
+        "checkedAt": db.utc_now(),
     }
 
 
@@ -913,8 +1048,11 @@ def create_scan(
     if mode not in {"discover", "seed", "validate"}:
         raise NicheV2Error("mode phải là discover, seed hoặc validate.")
     clean_formats = list(dict.fromkeys(str(value) for value in formats if value in {"long", "shorts"}))
-    if not clean_formats:
-        raise NicheV2Error("Cần chọn ít nhất một format.")
+    if len(clean_formats) != 1 or len(formats) != 1:
+        raise NicheV2Error(
+            "Mỗi scan phải chọn đúng một format Long-form hoặc Shorts.",
+            code="invalid_format_selection",
+        )
     clean_seeds = list(dict.fromkeys(str(value).strip() for value in seeds if str(value).strip()))[:5]
     if mode in {"seed", "validate"} and not clean_seeds:
         raise NicheV2Error("Seed/Validate cần ít nhất một keyword hoặc channel URL.")
@@ -934,7 +1072,11 @@ def create_scan(
         if preflight[key]["status"] != "complete"
     ]
     if unavailable:
-        raise NicheV2Error(f"Preflight chưa đạt: {', '.join(unavailable)}.")
+        raise NicheV2Error(
+            f"Preflight chưa đạt: {', '.join(unavailable)}.",
+            code="preflight_failed",
+            stage="preflight",
+        )
     _channel, credential_key = _quota_context(int(channel_id))
     reservation = _estimated_reservation(mode, clean_seeds)
     _reserve_quota(credential_key, reservation)
@@ -950,6 +1092,11 @@ def create_scan(
     call_ledger = {
         "searchCalls": 0, "standardCalls": 0, "attempts": 0,
         "failedCalls": 0, "retryCalls": 0, "cacheHits": 0, "endpoints": {},
+        "verification": {
+            "channelsPlanned": 0, "channelsProcessed": 0, "channelsSucceeded": 0,
+            "candidateVideos": 0, "verifiedVideos": 0, "unknownVideos": 0,
+            "proxyFailures": 0, "gpmFallbacks": 0, "lastHeartbeatAt": "",
+        },
     }
     conn = _connect()
     try:
@@ -1007,7 +1154,8 @@ def _update_scan(scan_id: str, **changes: Any) -> dict | None:
     scalar = {
         "status", "stage", "progress", "error", "started_at", "finished_at", "expires_at",
         "cancel_requested", "quota_reserved", "quota_spent",
-        "failure_code", "failure_retryable", "quota_credential_key",
+        "failure_code", "failure_retryable", "failed_stage", "completion_kind",
+        "quota_credential_key",
     }
     json_fields = {"sourceStatus": "source_status_json", "callLedger": "call_ledger_json", "checkpoint": "checkpoint_json"}
     assignments: list[str] = []
@@ -1091,6 +1239,7 @@ def _source_warnings(scan_id: str) -> list[dict]:
                 "sourceKey": str(row["source_key"]),
                 "status": str(row["status"]),
                 "httpStatus": payload.get("httpStatus"),
+                "code": str(payload.get("code") or payload.get("reason") or "source_unavailable")[:80],
                 "reason": str(payload.get("reason") or "source_unavailable")[:80],
                 "attempts": max(1, int(payload.get("attempts") or 1)),
             }
@@ -1112,8 +1261,6 @@ def get_scan(
     warnings = _source_warnings(scan_id)
     item["warnings"] = warnings
     item["warningCount"] = len(warnings)
-    if item.get("status") in {"paused", "failed", "cancelled"}:
-        item["retryable"] = True
     if include_opportunities:
         item["opportunities"] = list_opportunities(scan_id)
     return item
@@ -1132,8 +1279,6 @@ def list_scans(*, limit: int = 50) -> list[dict]:
         value.pop("checkpoint", None)
         value["warningCount"] = len(_source_warnings(str(value.get("id") or "")))
         value.pop("warnings", None)
-        if value.get("status") in {"paused", "failed", "cancelled"}:
-            value["retryable"] = True
         items.append(value)
     return items
 
@@ -1377,13 +1522,13 @@ def purge_expired_data(*, now: str | None = None) -> dict:
 
 
 def _check_runtime(scan_id: str, deadline: float) -> dict:
-    if time.monotonic() >= deadline:
-        raise NicheV2Error("Niche Research đã vượt deadline 15 phút.")
     scan = get_scan(scan_id, include_opportunities=False, include_checkpoint=True)
     if not scan:
         raise NicheV2Error("Không tìm thấy scan.")
+    if time.monotonic() >= deadline:
+        raise ScanDeadlineExceeded(stage=str(scan.get("stage") or ""))
     if scan.get("cancelRequested"):
-        raise ScanCanceled("Scan đã được hủy theo yêu cầu.")
+        raise ScanCanceled()
     return scan
 
 
@@ -1449,9 +1594,12 @@ def _cached_api_json(
     payload: dict = {}
     for attempt in range(MAX_HTTP_RETRIES + 1):
         _check_runtime(scan_id, deadline)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise ScanDeadlineExceeded(stage="source_discovery")
         _consume_api_attempt(scan_id, endpoint, cost, is_retry=attempt > 0)
         try:
-            with opener.open(request, timeout=HTTP_TIMEOUT_SECONDS) as response:
+            with opener.open(request, timeout=max(0.1, min(HTTP_TIMEOUT_SECONDS, remaining))) as response:
                 raw = response.read(MAX_RESPONSE_BYTES + 1)
             if len(raw) > MAX_RESPONSE_BYTES:
                 raise ValueError("response_too_large")
@@ -1764,7 +1912,12 @@ def _video_from_api(item: dict, *, content_format: str, source_groups: Iterable[
     statistics_data = item.get("statistics") or {}
     video_id = str(item.get("id") or "")
     channel_id = str(snippet.get("channelId") or "")
-    if not video_id or not channel_id or snippet.get("liveBroadcastContent") in {"live", "upcoming"}:
+    if (
+        not video_id
+        or not channel_id
+        or "viewCount" not in statistics_data
+        or snippet.get("liveBroadcastContent") in {"live", "upcoming"}
+    ):
         return None
     published_at = str(snippet.get("publishedAt") or "")
     age = max(1.0, _age_days(published_at))
@@ -1785,6 +1938,50 @@ def _video_from_api(item: dict, *, content_format: str, source_groups: Iterable[
     }
 
 
+def _update_verification_state(
+    scan_id: str,
+    *,
+    verification: dict[str, Any],
+    checkpoint: dict[str, Any] | None = None,
+    progress: int | None = None,
+) -> None:
+    conn = _connect(immediate=True)
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute(
+            "SELECT call_ledger_json, checkpoint_json FROM niche_v2_scans WHERE id = ?",
+            (scan_id,),
+        ).fetchone()
+        if not row:
+            raise NicheV2Error("Không tìm thấy scan để ghi tiến độ verification.")
+        ledger = _json(row["call_ledger_json"], {})
+        ledger["verification"] = dict(verification)
+        current_checkpoint = _json(row["checkpoint_json"], {})
+        if checkpoint is not None:
+            current_checkpoint["verification"] = dict(checkpoint)
+        assignments = ["call_ledger_json = ?", "checkpoint_json = ?", "updated_at = ?"]
+        values: list[Any] = [
+            json.dumps(ledger, ensure_ascii=False),
+            json.dumps(current_checkpoint, ensure_ascii=False),
+            db.utc_now(),
+        ]
+        if progress is not None:
+            assignments.append("progress = ?")
+            values.append(max(45, min(79, int(progress))))
+        values.append(scan_id)
+        conn.execute(
+            f"UPDATE niche_v2_scans SET {', '.join(assignments)} WHERE id = ?",
+            values,
+        )
+        conn.execute("COMMIT")
+    except Exception:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+        raise
+    finally:
+        conn.close()
+
+
 def _collect_verified_videos(
     scan: dict,
     source_items: list[dict],
@@ -1794,6 +1991,7 @@ def _collect_verified_videos(
     proxy: str,
     gpm_profile_id: str,
     deadline: float,
+    verification_deadline: float,
 ) -> tuple[list[dict], list[dict], dict[str, str]]:
     scan_id = str(scan["id"])
     anchor_video_ids = {
@@ -1818,7 +2016,7 @@ def _collect_verified_videos(
     channel_ids = list(groups_by_channel)
     channel_items = _batch_api_items(
         scan_id, "channels", channel_ids, "snippet,statistics,contentDetails",
-        token=token, proxy=proxy, deadline=deadline,
+        token=token, proxy=proxy, deadline=verification_deadline,
     )
     channels = [_channel_from_api(item) for item in channel_items]
     max_age = int(scan["newChannelMaxAgeDays"])
@@ -1838,51 +2036,243 @@ def _collect_verified_videos(
     channels = channels[:MAX_CHANNELS]
     allowed_channels = {item["channel_id"] for item in channels}
     channel_map = {item["channel_id"]: item for item in channels}
-    verified_format_by_id: dict[str, str] = {}
-    verification_source: dict[str, str] = {}
-    all_verified_ids: list[str] = []
-    per_format_counts: Counter[str] = Counter()
-    failures = 0
-    for channel in channels:
-        for content_format in scan["formats"]:
-            if per_format_counts[content_format] >= MAX_CHANNELS_PER_FORMAT:
-                continue
-            _check_runtime(scan_id, deadline)
-            try:
-                result = competitor_radar.discover_videos(
-                    channel["channel_id"], proxy, gpm_profile_id,
-                    limit=MAX_UPLOADS_PER_CHANNEL_FORMAT,
-                    timeout_seconds=HTTP_TIMEOUT_SECONDS,
-                    use_rss=True,
-                    content_format=content_format,
-                )
-            except competitor_radar.CompetitorRadarError as exc:
-                failures += 1
-                logger.info(
-                    "Niche v2 format verification skipped channel=%s format=%s error=%s",
-                    channel["channel_id"], content_format, security_logging.redact_sensitive(str(exc)),
-                )
-                continue
-            expected = "short" if content_format == "shorts" else "long_form"
-            eligible = 0
-            for record in result.get("items") or []:
-                if record.get("eligibility_status") != "eligible" or record.get("content_type") != expected:
-                    continue
-                video_id = str(record.get("youtube_video_id") or "")
-                if not video_id:
-                    continue
-                verified_format_by_id[video_id] = content_format
-                verification_source[video_id] = str(result.get("scan_source") or "unknown")
-                all_verified_ids.append(video_id)
-                eligible += 1
-                if eligible >= MAX_UPLOADS_PER_CHANNEL_FORMAT:
-                    break
-            if eligible:
-                per_format_counts[content_format] += 1
-    details = _batch_api_items(
-        scan_id, "videos", all_verified_ids, "snippet,contentDetails,statistics,topicDetails",
-        token=token, proxy=proxy, deadline=deadline,
+    content_format = str((scan.get("formats") or [""])[0])
+    checkpoint_root = dict(scan.get("checkpoint") or {})
+    saved_checkpoint = dict(checkpoint_root.get("verification") or {})
+    saved_at = _parse_time(saved_checkpoint.get("capturedAt"))
+    checkpoint_valid = bool(
+        saved_checkpoint.get("format") == content_format
+        and saved_at
+        and _age_days(saved_at.isoformat()) <= EVIDENCE_TTL_DAYS
     )
+    verified_format_by_id = {
+        str(video_id): content_format
+        for video_id, saved_format in dict(saved_checkpoint.get("verifiedFormatById") or {}).items()
+        if checkpoint_valid and str(saved_format) == content_format
+    }
+    verification_source = {
+        str(video_id): str(source or "unknown")
+        for video_id, source in dict(saved_checkpoint.get("verificationSource") or {}).items()
+        if checkpoint_valid and str(video_id) in verified_format_by_id
+    }
+    processed_channels = {
+        str(value) for value in (saved_checkpoint.get("processedChannels") or [])
+    } if checkpoint_valid else set()
+    successful_channels = {
+        str(value) for value in (saved_checkpoint.get("successfulChannels") or [])
+    } if checkpoint_valid else set()
+    candidate_count = int(saved_checkpoint.get("candidateVideos") or 0) if checkpoint_valid else 0
+    unknown_count = int(saved_checkpoint.get("unknownVideos") or 0) if checkpoint_valid else 0
+    failures = int(saved_checkpoint.get("failures") or 0) if checkpoint_valid else 0
+    proxy_failures = int(saved_checkpoint.get("proxyFailures") or 0) if checkpoint_valid else 0
+    gpm_fallbacks = int(saved_checkpoint.get("gpmFallbacks") or 0) if checkpoint_valid else 0
+    channels_attempted = len(processed_channels)
+    budget_exhausted = False
+    last_heartbeat_write = 0.0
+
+    def snapshot(*, current_channel: str = "", current_phase: str = "") -> tuple[dict, dict]:
+        now_iso = db.utc_now()
+        verification = {
+            "channelsPlanned": len(channels),
+            "channelsProcessed": channels_attempted,
+            "channelsSucceeded": len(successful_channels),
+            "candidateVideos": candidate_count,
+            "verifiedVideos": len(verified_format_by_id),
+            "unknownVideos": unknown_count,
+            "proxyFailures": proxy_failures,
+            "gpmFallbacks": gpm_fallbacks,
+            "currentChannel": current_channel,
+            "currentPhase": current_phase,
+            "lastHeartbeatAt": now_iso,
+        }
+        checkpoint = {
+            "format": content_format,
+            "processedChannels": sorted(processed_channels),
+            "successfulChannels": sorted(successful_channels),
+            "verifiedFormatById": dict(verified_format_by_id),
+            "verificationSource": dict(verification_source),
+            "candidateVideos": candidate_count,
+            "unknownVideos": unknown_count,
+            "failures": failures,
+            "proxyFailures": proxy_failures,
+            "gpmFallbacks": gpm_fallbacks,
+            "capturedAt": now_iso,
+        }
+        return verification, checkpoint
+
+    initial_verification, initial_checkpoint = snapshot()
+    _update_verification_state(
+        scan_id,
+        verification=initial_verification,
+        checkpoint=initial_checkpoint,
+        progress=45 + int(34 * channels_attempted / max(1, len(channels))),
+    )
+    channel_loop_deadline = verification_deadline - VERIFICATION_METADATA_RESERVE_SECONDS
+    for channel in channels:
+        channel_id = str(channel["channel_id"])
+        if len(successful_channels) >= MAX_CHANNELS_PER_FORMAT:
+            break
+        if channel_id in processed_channels:
+            continue
+        _check_runtime(scan_id, deadline)
+        if time.monotonic() >= channel_loop_deadline:
+            budget_exhausted = True
+            break
+        channel_deadline = min(
+            channel_loop_deadline,
+            time.monotonic() + CHANNEL_VERIFICATION_BUDGET_SECONDS,
+        )
+        channels_attempted += 1
+
+        def heartbeat(event: dict[str, Any]) -> None:
+            nonlocal last_heartbeat_write
+            _check_runtime(scan_id, deadline)
+            now_monotonic = time.monotonic()
+            if now_monotonic - last_heartbeat_write < 2.0:
+                return
+            last_heartbeat_write = now_monotonic
+            verification, checkpoint = snapshot(
+                current_channel=channel_id,
+                current_phase=str(event.get("phase") or "verification"),
+            )
+            _update_verification_state(
+                scan_id,
+                verification=verification,
+                checkpoint=checkpoint,
+                progress=45 + int(34 * channels_attempted / max(1, len(channels))),
+            )
+
+        try:
+            result = competitor_radar.discover_videos(
+                channel_id, proxy, gpm_profile_id,
+                limit=MAX_UPLOADS_PER_CHANNEL_FORMAT,
+                timeout_seconds=HTTP_TIMEOUT_SECONDS,
+                use_rss=True,
+                content_format=content_format,
+                deadline=channel_deadline,
+                cancel_check=lambda: _check_runtime(scan_id, deadline),
+                progress_callback=heartbeat,
+                candidate_limit=MAX_UPLOADS_PER_CHANNEL_FORMAT,
+                max_watch_pages=MAX_AMBIGUOUS_WATCH_PAGES,
+            )
+        except competitor_radar.CompetitorDeadlineExceeded:
+            failures += 1
+            if time.monotonic() >= channel_loop_deadline:
+                budget_exhausted = True
+                break
+            _record_source(
+                scan_id,
+                source_type="formatVerification",
+                source_key=f"channel:{channel_id}:{content_format}",
+                status="unknown",
+                payload={"code": "channel_budget_exhausted", "reason": "channel_budget_exhausted", "attempts": 1},
+            )
+            verification, checkpoint = snapshot()
+            _update_verification_state(
+                scan_id,
+                verification=verification,
+                checkpoint=checkpoint,
+                progress=45 + int(34 * channels_attempted / max(1, len(channels))),
+            )
+            continue
+        except competitor_radar.CompetitorRadarError as exc:
+            failures += 1
+            proxy_failures += 1
+            _record_source(
+                scan_id,
+                source_type="formatVerification",
+                source_key=f"channel:{channel_id}:{content_format}",
+                status="unknown",
+                payload={"code": "format_source_unavailable", "reason": type(exc).__name__, "attempts": 1},
+            )
+            logger.info(
+                "Niche v2 format verification skipped channel=%s format=%s error=%s",
+                channel_id, content_format, security_logging.redact_sensitive(str(exc)),
+            )
+            verification, checkpoint = snapshot()
+            _update_verification_state(
+                scan_id,
+                verification=verification,
+                checkpoint=checkpoint,
+                progress=45 + int(34 * channels_attempted / max(1, len(channels))),
+            )
+            continue
+        records = list(result.get("items") or [])[:MAX_UPLOADS_PER_CHANNEL_FORMAT]
+        candidate_count += len(records)
+        if str(result.get("scan_source") or "") == "gpm_browser":
+            gpm_fallbacks += 1
+        expected = "short" if content_format == "shorts" else "long_form"
+        eligible = 0
+        for record in records:
+            if record.get("eligibility_status") != "eligible" or record.get("content_type") != expected:
+                unknown_count += 1
+                continue
+            video_id = str(record.get("youtube_video_id") or "")
+            if not video_id:
+                unknown_count += 1
+                continue
+            verified_format_by_id[video_id] = content_format
+            verification_source[video_id] = str(result.get("scan_source") or "unknown")
+            eligible += 1
+        processed_channels.add(channel_id)
+        if eligible:
+            successful_channels.add(channel_id)
+        _record_source(
+            scan_id,
+            source_type="formatVerification",
+            source_key=f"channel:{channel_id}:{content_format}",
+            status="complete" if eligible else "unknown",
+            payload={
+                "code": "", "reason": "" if eligible else "no_verified_candidates", "attempts": 1,
+                "candidateCount": len(records), "verifiedCount": eligible,
+                "source": str(result.get("scan_source") or "unknown"),
+            },
+        )
+        verification, checkpoint = snapshot()
+        _update_verification_state(
+            scan_id,
+            verification=verification,
+            checkpoint=checkpoint,
+            progress=45 + int(34 * channels_attempted / max(1, len(channels))),
+        )
+
+    all_verified_ids = list(dict.fromkeys(verified_format_by_id))
+    details_by_id = {
+        str(item.get("id") or ""): item
+        for item in source_items
+        if str(item.get("id") or "") in verified_format_by_id
+        and "viewCount" in (item.get("statistics") or {})
+    }
+    missing_detail_ids = [video_id for video_id in all_verified_ids if video_id not in details_by_id]
+    if missing_detail_ids:
+        try:
+            for item in _batch_api_items(
+                scan_id,
+                "videos",
+                missing_detail_ids,
+                "snippet,contentDetails,statistics,topicDetails",
+                token=token,
+                proxy=proxy,
+                deadline=verification_deadline,
+            ):
+                video_id = str(item.get("id") or "")
+                if video_id:
+                    details_by_id[video_id] = item
+        except ScanDeadlineExceeded:
+            budget_exhausted = True
+    details = list(details_by_id.values())
+    if budget_exhausted:
+        _record_source(
+            scan_id,
+            source_type="formatVerification",
+            source_key="verification-budget",
+            status="unavailable",
+            payload={
+                "code": "verification_budget_exhausted",
+                "reason": "verification_budget_exhausted",
+                "attempts": 1,
+            },
+        )
     videos: list[dict] = []
     for item in details:
         video_id = str(item.get("id") or "")
@@ -1898,8 +2288,24 @@ def _collect_verified_videos(
         if value:
             value["verification_source"] = verification_source.get(video_id, "unknown")
             videos.append(value)
-    status = "complete" if videos and failures == 0 else "partial" if videos else "unavailable"
-    return videos, list(channel_map.values()), {"formatVerification": status, "verificationFailures": str(failures)}
+    status = (
+        "complete"
+        if videos and failures == 0 and unknown_count == 0 and not budget_exhausted
+        else "partial" if videos else "unavailable"
+    )
+    final_verification, final_checkpoint = snapshot()
+    final_verification["verifiedVideos"] = len(videos)
+    _update_verification_state(
+        scan_id,
+        verification=final_verification,
+        checkpoint=final_checkpoint,
+        progress=79,
+    )
+    return videos, list(channel_map.values()), {
+        "formatVerification": status,
+        "verificationFailures": str(failures),
+        "budgetExhausted": "1" if budget_exhausted else "0",
+    }
 
 
 def _persist_collection(
@@ -1908,8 +2314,14 @@ def _persist_collection(
     captured = db.utc_now()
     expires = _iso_after(days=EVIDENCE_TTL_DAYS)
     conn = _connect()
-    conn.execute("DELETE FROM niche_v2_channels WHERE scan_id = ?", (scan["id"],))
-    conn.execute("DELETE FROM niche_v2_videos WHERE scan_id = ?", (scan["id"],))
+    conn.execute(
+        "DELETE FROM niche_v2_channels WHERE scan_id = ? AND expires_at <= ?",
+        (scan["id"], captured),
+    )
+    conn.execute(
+        "DELETE FROM niche_v2_videos WHERE scan_id = ? AND expires_at <= ?",
+        (scan["id"], captured),
+    )
     formats_by_channel: dict[str, set[str]] = defaultdict(set)
     for video in videos:
         formats_by_channel[video["channel_id"]].add(video["content_format"])
@@ -2386,7 +2798,13 @@ def _enrich_labels_with_chatgpt(
 
 
 def _run_pipeline(scan_id: str) -> None:
-    deadline = time.monotonic() + JOB_DEADLINE_SECONDS
+    pipeline_started = time.monotonic()
+    deadline = pipeline_started + JOB_DEADLINE_SECONDS
+    preflight_deadline = pipeline_started + PREFLIGHT_BUDGET_SECONDS
+    discovery_deadline = min(
+        deadline - FINALIZATION_RESERVE_SECONDS,
+        preflight_deadline + DISCOVERY_BUDGET_SECONDS,
+    )
     initial = get_scan(scan_id, include_opportunities=False, include_checkpoint=True)
     if not initial:
         with _active_lock:
@@ -2398,6 +2816,7 @@ def _run_pipeline(scan_id: str) -> None:
         _update_scan(
             scan_id, status="running", stage="preflight", progress=5,
             started_at=scan.get("startedAt") or db.utc_now(), error="",
+            failed_stage="", completion_kind="",
         )
         db.update_system_job(job_id, status="running", progress="Đang kiểm tra OAuth, proxy và GPM", error="")
         channel = db.get_youtube_channel(int(scan["channelId"]), include_tokens=True)
@@ -2408,11 +2827,18 @@ def _run_pipeline(scan_id: str) -> None:
         if not parse_proxy_url(proxy) or not gpm_profile_id:
             raise NicheV2Error("Proxy hoặc GPM profile không hợp lệ; scan dừng fail-closed.")
         token = youtube_comments.access_token_for_channel(channel, _persist_refreshed_token, proxy=proxy)
+        if time.monotonic() >= preflight_deadline:
+            raise NicheV2Error(
+                "Preflight vượt ngân sách 60 giây.",
+                code="preflight_timeout",
+                retryable=True,
+                stage="preflight",
+            )
         scan = _check_runtime(scan_id, deadline)
         _update_scan(scan_id, stage="source_discovery", progress=15)
         db.update_system_job(job_id, progress="Đang tìm market anchors và seed evidence")
         source_items, groups_by_video, source_records = _discover_sources(
-            scan, token=token, proxy=proxy, deadline=deadline
+            scan, token=token, proxy=proxy, deadline=discovery_deadline
         )
         if not source_items and not any(record.get("channelIds") for record in source_records):
             raise NicheV2Error("Không tìm thấy source video/channel phù hợp.")
@@ -2421,13 +2847,24 @@ def _run_pipeline(scan_id: str) -> None:
         _update_scan(scan_id, stage="format_verification", progress=45, sourceStatus=source_status)
         db.update_system_job(job_id, progress="Đang xác minh Shorts/Long-form qua Radar")
         scan = _check_runtime(scan_id, deadline)
+        unused_discovery = max(0.0, discovery_deadline - time.monotonic())
+        verification_deadline = min(
+            deadline - FINALIZATION_RESERVE_SECONDS,
+            time.monotonic() + VERIFICATION_BUDGET_SECONDS + unused_discovery,
+        )
         videos, channels, verification = _collect_verified_videos(
             scan, source_items, groups_by_video,
             token=token, proxy=proxy, gpm_profile_id=gpm_profile_id, deadline=deadline,
+            verification_deadline=verification_deadline,
         )
         source_status["formatVerification"] = verification["formatVerification"]
         if not videos:
-            raise NicheV2Error("Không có video nào xác minh được đúng format; score không được suy đoán.")
+            raise NicheV2Error(
+                "Không có video nào xác minh được đúng format; score không được suy đoán.",
+                code="no_verified_format_evidence",
+                retryable=True,
+                stage="format_verification",
+            )
         _persist_collection(scan, source_records, channels, videos)
         _update_scan(scan_id, stage="analysis", progress=80, sourceStatus=source_status)
         db.update_system_job(job_id, progress="Đang dựng evidence và opportunity")
@@ -2435,7 +2872,9 @@ def _run_pipeline(scan_id: str) -> None:
         opportunities = _analyze(scan, videos, channels)
         if scan["analyticsMode"] == "approved":
             opportunities, source_status["aiLabels"] = _enrich_labels_with_chatgpt(
-                opportunities, scan_id=scan_id, deadline=deadline
+                opportunities,
+                scan_id=scan_id,
+                deadline=deadline - PERSISTENCE_RESERVE_SECONDS,
             )
         else:
             source_status["aiLabels"] = "disabled_basic_mode"
@@ -2467,14 +2906,28 @@ def _run_pipeline(scan_id: str) -> None:
         conn.commit()
         conn.close()
         finished = db.utc_now()
+        completion_kind = "partial" if (
+            any(value == "partial" for value in source_status.values())
+            or bool(_source_warnings(scan_id))
+        ) else "complete"
         _update_scan(
             scan_id, status="completed", stage="completed", progress=100,
             sourceStatus=source_status, finished_at=finished,
-            failure_code="", failure_retryable=0,
+            failure_code="", failure_retryable=0, failed_stage="",
+            completion_kind=completion_kind,
         )
         db.update_system_job(
-            job_id, status="completed", progress="Niche Research v2 hoàn tất",
-            result={"scan_id": scan_id, "opportunity_count": len(opportunities)}, finished_at=finished,
+            job_id, status="completed",
+            progress=(
+                "Niche Research v2 hoàn tất với dữ liệu partial"
+                if completion_kind == "partial" else "Niche Research v2 hoàn tất"
+            ),
+            result_json={
+                "scan_id": scan_id,
+                "opportunity_count": len(opportunities),
+                "completion_kind": completion_kind,
+            },
+            finished_at=finished,
         )
     except ScanCanceled:
         finished = db.utc_now()
@@ -2486,6 +2939,8 @@ def _run_pipeline(scan_id: str) -> None:
         _update_scan(
             scan_id, status="cancelled", stage="cancelled", finished_at=finished,
             sourceStatus=source_status, failure_code="cancelled", failure_retryable=1,
+            failed_stage=str(latest.get("failedStage") or latest.get("stage") or ""),
+            completion_kind="",
         )
         db.update_system_job(job_id, status="canceled", progress="Đã hủy Niche Research v2", finished_at=finished)
     except Exception as exc:
@@ -2502,10 +2957,17 @@ def _run_pipeline(scan_id: str) -> None:
         for key, value in list(source_status.items()):
             if value == "pending":
                 source_status[key] = "failed" if key == stage_source else "not_run"
-        failure_code = exc.reason if isinstance(exc, UpstreamAPIError) else type(exc).__name__
+        failure_code = str(
+            getattr(exc, "code", "")
+            or (exc.reason if isinstance(exc, UpstreamAPIError) else type(exc).__name__)
+        )
+        retryable = bool(getattr(exc, "retryable", False))
+        error_stage = str(getattr(exc, "stage", "") or failed_stage)
         _update_scan(
             scan_id, status="failed", stage="failed", error=safe_error, finished_at=finished,
-            sourceStatus=source_status, failure_code=failure_code, failure_retryable=1,
+            sourceStatus=source_status, failure_code=failure_code,
+            failure_retryable=1 if retryable else 0,
+            failed_stage=error_stage, completion_kind="",
         )
         db.update_system_job(
             job_id, status="error", progress="Niche Research v2 thất bại", error=safe_error, finished_at=finished
@@ -2541,7 +3003,13 @@ def request_cancel(scan_id: str) -> dict:
         raise NicheV2Error("Không tìm thấy scan.")
     if scan["status"] not in {"queued", "running", "cancelling"}:
         raise NicheV2Error("Chỉ có thể hủy scan đang queued/running.")
-    _update_scan(scan_id, status="cancelling", stage="cancelling", cancel_requested=True)
+    _update_scan(
+        scan_id,
+        status="cancelling",
+        stage="cancelling",
+        failed_stage=str(scan.get("stage") or ""),
+        cancel_requested=True,
+    )
     db.update_system_job(str(scan["jobId"]), status="canceling", progress="Đang hủy Niche Research v2", cancel_requested=1)
     return get_scan(scan_id, include_opportunities=True) or {}
 
@@ -2552,13 +3020,35 @@ def resume_scan(scan_id: str) -> dict:
         raise NicheV2Error("Không tìm thấy scan.")
     if scan["status"] not in {"paused", "failed", "cancelled"}:
         raise NicheV2Error("Chỉ có thể resume scan paused, failed hoặc cancelled.")
+    if scan["status"] == "failed" and not scan.get("retryable"):
+        raise NicheV2Error(
+            "Scan thất bại do lỗi không thể Retry; hãy sửa preflight hoặc tạo scan mới.",
+            code="scan_not_retryable",
+            stage=str(scan.get("failedStage") or scan.get("stage") or ""),
+        )
+    if len(scan.get("formats") or []) != 1:
+        raise NicheV2Error(
+            "Scan hai-format cũ không còn được hỗ trợ.",
+            code="legacy_multi_format_unsupported",
+        )
+    settings = get_settings()
+    if scan.get("analyticsMode") == "approved" and not settings["analyticsApproved"]:
+        raise NicheV2Error(
+            "Approval analytics đã tắt; không thể Retry scan Approved.",
+            code="approval_disabled",
+            stage="preflight",
+        )
     preflight = capabilities(int(scan["channelId"]))
     unavailable = [
         key for key in ("oauth", "proxy", "gpm", "youtubeData")
         if preflight[key]["status"] != "complete"
     ]
     if unavailable:
-        raise NicheV2Error(f"Preflight chưa đạt: {', '.join(unavailable)}.")
+        raise NicheV2Error(
+            f"Preflight chưa đạt: {', '.join(unavailable)}.",
+            code="preflight_failed",
+            stage="preflight",
+        )
     _channel, credential_key = _quota_context(int(scan["channelId"]))
     with _active_lock:
         if scan_id in _active_scans:
@@ -2588,17 +3078,16 @@ def resume_scan(scan_id: str) -> dict:
     try:
         _reserve_quota(credential_key, reservation)
         reserved = True
-        settings = get_settings()
         source_status = {
             "youtubeData": "pending",
             "formatVerification": "pending",
-            "aiLabels": "pending" if settings["analyticsApproved"] else "disabled_basic_mode",
+            "aiLabels": "pending" if scan.get("analyticsMode") == "approved" else "disabled_basic_mode",
         }
         _update_scan(
             scan_id, status="queued", stage="resume", progress=0, cancel_requested=False,
             error="", finished_at="", quota_reserved=reservation,
             quota_credential_key=credential_key, failure_code="", failure_retryable=0,
-            sourceStatus=source_status,
+            failed_stage="", completion_kind="", sourceStatus=source_status,
         )
         conn = _connect()
         conn.execute(
@@ -2640,6 +3129,8 @@ def resume_scan(scan_id: str) -> dict:
             finished_at=scan.get("finishedAt") or "",
             failure_code=scan.get("failureCode") or "",
             failure_retryable=1 if scan.get("retryable") else 0,
+            failed_stage=scan.get("failedStage") or "",
+            completion_kind=scan.get("completionKind") or "",
             sourceStatus=previous_source_status,
         )
         restore_conn: sqlite3.Connection | None = None

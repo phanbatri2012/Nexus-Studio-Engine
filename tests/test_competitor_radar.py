@@ -3,6 +3,7 @@ import io
 import json
 import sqlite3
 import tempfile
+import time
 import unittest
 import urllib.error
 from pathlib import Path
@@ -932,6 +933,70 @@ class TestCompetitorRadarScheduling(unittest.TestCase):
         self.assertEqual(videos[0]["youtube_video_id"], "abcdefghijk")
         self.assertEqual(opener.open.call_count, 2)
         sleep.assert_called_once_with(0.0)
+
+    @patch.object(competitor_radar, "create_proxy_opener")
+    def test_feed_timeout_is_clamped_to_remaining_deadline(self, create_opener):
+        class Response:
+            headers = {"Content-Type": "text/xml; charset=UTF-8"}
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def read(self, _limit):
+                return (
+                    '<feed xmlns="http://www.w3.org/2005/Atom" '
+                    'xmlns:yt="http://www.youtube.com/xml/schemas/2015">'
+                    '<entry><yt:videoId>abcdefghijk</yt:videoId><title>Video</title>'
+                    '<published>2026-10-17T08:00:00Z</published></entry></feed>'
+                ).encode()
+
+        opener = MagicMock()
+        opener.open.return_value = Response()
+        create_opener.return_value = opener
+        competitor_radar.fetch_channel_feed(
+            "UC_COMPETITOR_000000001",
+            "http://127.0.0.1:8080",
+            timeout_seconds=20,
+            deadline=time.monotonic() + 0.5,
+        )
+        timeout = opener.open.call_args.kwargs["timeout"]
+        self.assertGreater(timeout, 0)
+        self.assertLessEqual(timeout, 0.5)
+
+    @patch.object(competitor_radar.time, "sleep")
+    @patch.object(competitor_radar, "create_proxy_opener")
+    def test_feed_cancel_is_checked_inside_retry_backoff(self, create_opener, sleep):
+        http_error = urllib.error.HTTPError(
+            "https://www.youtube.com/feeds/videos.xml",
+            503,
+            "Unavailable",
+            {},
+            io.BytesIO(b"unavailable"),
+        )
+        opener = MagicMock()
+        opener.open.side_effect = http_error
+        create_opener.return_value = opener
+        checks = 0
+
+        def cancel_check():
+            nonlocal checks
+            checks += 1
+            if checks >= 2:
+                raise RuntimeError("cancelled by scan")
+
+        with self.assertRaisesRegex(RuntimeError, "cancelled by scan"):
+            competitor_radar.fetch_channel_feed(
+                "UC_COMPETITOR_000000001",
+                "http://127.0.0.1:8080",
+                retry_delays=(5,),
+                deadline=time.monotonic() + 30,
+                cancel_check=cancel_check,
+            )
+        self.assertEqual(opener.open.call_count, 1)
+        sleep.assert_not_called()
 
     def test_feed_parser_keeps_only_baseline_count(self):
         entries = "".join(

@@ -5,17 +5,21 @@ from __future__ import annotations
 import asyncio
 import datetime as dt
 import json
+import logging
 import re
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
-from typing import Any, Iterable
+from typing import Any, Callable, Iterable
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from nexus_engine.services import channel_scanner_service, human_behavior as hb
 from nexus_engine.services.proxy_utils import create_proxy_opener, parse_proxy_url
+
+
+logger = logging.getLogger(__name__)
 
 
 BASELINE_VIDEO_COUNT = 15
@@ -54,6 +58,87 @@ class CompetitorSourceUnavailable(CompetitorRadarError):
         super().__init__(message)
         self.source = str(source or "unknown")
         self.status_code = int(status_code or 0)
+
+
+class CompetitorDeadlineExceeded(CompetitorRadarError):
+    """Raised when a bounded caller has no time left for another operation."""
+
+
+def _run_guard(
+    *,
+    deadline: float | None = None,
+    cancel_check: Callable[[], None] | None = None,
+) -> None:
+    if cancel_check is not None:
+        cancel_check()
+    if deadline is not None and time.monotonic() >= deadline:
+        raise CompetitorDeadlineExceeded("Radar đã hết ngân sách thời gian xác minh.")
+
+
+def _remaining_timeout(timeout_seconds: float, deadline: float | None) -> float:
+    timeout = max(0.1, float(timeout_seconds))
+    if deadline is None:
+        return timeout
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise CompetitorDeadlineExceeded("Radar đã hết ngân sách thời gian xác minh.")
+    return max(0.1, min(timeout, remaining))
+
+
+def _emit_progress(
+    callback: Callable[[dict[str, Any]], None] | None,
+    **payload: Any,
+) -> None:
+    if callback is not None:
+        callback(dict(payload))
+
+
+def _guarded_sleep(
+    seconds: float,
+    *,
+    deadline: float | None = None,
+    cancel_check: Callable[[], None] | None = None,
+) -> None:
+    remaining_sleep = max(0.0, float(seconds))
+    if remaining_sleep <= 0:
+        _run_guard(deadline=deadline, cancel_check=cancel_check)
+        time.sleep(0.0)
+        _run_guard(deadline=deadline, cancel_check=cancel_check)
+        return
+    for _ in range(max(1, min(40, int(remaining_sleep / 0.25) + 1))):
+        _run_guard(deadline=deadline, cancel_check=cancel_check)
+        if remaining_sleep <= 0:
+            return
+        interval = min(0.25, remaining_sleep, _remaining_timeout(remaining_sleep, deadline))
+        time.sleep(interval)
+        remaining_sleep -= interval
+    _run_guard(deadline=deadline, cancel_check=cancel_check)
+
+
+async def _await_guarded(
+    awaitable,
+    *,
+    timeout_seconds: float,
+    deadline: float | None = None,
+    cancel_check: Callable[[], None] | None = None,
+):
+    """Await one browser operation within the remaining verification budget."""
+    try:
+        _run_guard(deadline=deadline, cancel_check=cancel_check)
+        timeout = _remaining_timeout(timeout_seconds, deadline)
+    except BaseException:
+        close = getattr(awaitable, "close", None)
+        if callable(close):
+            close()
+        raise
+    try:
+        result = await asyncio.wait_for(awaitable, timeout=timeout)
+    except asyncio.TimeoutError as exc:
+        raise CompetitorDeadlineExceeded(
+            "Radar đã hết thời gian chờ thao tác trình duyệt."
+        ) from exc
+    _run_guard(deadline=deadline, cancel_check=cancel_check)
+    return result
 
 
 def normalize_competitor_reference(value: str) -> str:
@@ -197,6 +282,9 @@ def fetch_channel_feed(
     timeout_seconds: float = 30.0,
     limit: int = BASELINE_VIDEO_COUNT,
     retry_delays: Iterable[float] = RSS_RETRY_DELAYS_SECONDS,
+    deadline: float | None = None,
+    cancel_check: Callable[[], None] | None = None,
+    progress_callback: Callable[[dict[str, Any]], None] | None = None,
 ) -> list[dict[str, str]]:
     """Fetch an RSS feed through the assigned proxy, with no direct fallback."""
     clean_channel_id = str(channel_id or "").strip()
@@ -213,20 +301,28 @@ def fetch_channel_feed(
     last_status = 0
     last_error = ""
     for attempt in range(len(delays) + 1):
+        _run_guard(deadline=deadline, cancel_check=cancel_check)
+        _emit_progress(progress_callback, source="rss", phase="request", attempt=attempt + 1)
         request = urllib.request.Request(
             url,
-                headers={"User-Agent": "Nexus-Studio-Engine-Competitor-Radar/1.0"},
+            headers={"User-Agent": "Nexus-Studio-Engine-Competitor-Radar/1.0"},
             method="GET",
         )
         try:
-            with opener.open(request, timeout=timeout_seconds) as response:
+            with opener.open(
+                request,
+                timeout=_remaining_timeout(timeout_seconds, deadline),
+            ) as response:
                 content_type = str(response.headers.get("Content-Type") or "").casefold()
                 if content_type and "xml" not in content_type and "atom" not in content_type:
                     raise CompetitorSourceUnavailable(
                         "rss", "YouTube RSS trả về kiểu nội dung không hợp lệ."
                     )
                 data = response.read(MAX_FEED_BYTES + 1)
-            return parse_channel_feed(data, limit=limit)
+            result = parse_channel_feed(data, limit=limit)
+            _run_guard(deadline=deadline, cancel_check=cancel_check)
+            _emit_progress(progress_callback, source="rss", phase="complete", candidates=len(result))
+            return result
         except urllib.error.HTTPError as exc:
             last_status = int(exc.code or 0)
             last_error = f"HTTP {last_status}"
@@ -239,7 +335,11 @@ def fetch_channel_feed(
         except (urllib.error.URLError, TimeoutError, OSError) as exc:
             last_error = type(exc).__name__
         if attempt < len(delays):
-            time.sleep(delays[attempt])
+            _guarded_sleep(
+                delays[attempt],
+                deadline=deadline,
+                cancel_check=cancel_check,
+            )
     detail = f" ({last_error})" if last_error else ""
     raise CompetitorSourceUnavailable(
         "rss",
@@ -543,10 +643,18 @@ def _classify_video_ids_with_proxy(
     limit: int,
     timeout_seconds: float,
     content_format: str,
+    deadline: float | None = None,
+    cancel_check: Callable[[], None] | None = None,
+    progress_callback: Callable[[dict[str, Any]], None] | None = None,
+    candidate_limit: int = 20,
+    max_watch_pages: int = 3,
 ) -> list[dict]:
     items: list[dict] = []
     eligible_count = 0
-    for video_id in video_ids:
+    watch_pages = 0
+    candidates = list(video_ids)[: max(1, int(candidate_limit))]
+    for index, video_id in enumerate(candidates):
+        _run_guard(deadline=deadline, cancel_check=cancel_check)
         if not VIDEO_ID_PATTERN.fullmatch(str(video_id or "")):
             continue
         known = known_by_id.get(video_id)
@@ -554,12 +662,27 @@ def _classify_video_ids_with_proxy(
             item = _known_video_record(
                 known, discovery_source=source, feed_item=feed_by_id.get(video_id)
             )
+        elif watch_pages >= max(0, int(max_watch_pages)):
+            item = _pending_video_record(
+                video_id,
+                discovery_source=source,
+                feed_item=feed_by_id.get(video_id),
+            )
         else:
             try:
+                watch_pages += 1
+                _emit_progress(
+                    progress_callback,
+                    source=source,
+                    phase="watch_page",
+                    candidateIndex=index + 1,
+                    candidateCount=len(candidates),
+                    watchPages=watch_pages,
+                )
                 data = _read_proxied_page(
                     opener,
                     f"https://www.youtube.com/watch?v={video_id}",
-                    timeout_seconds=timeout_seconds,
+                    timeout_seconds=_remaining_timeout(timeout_seconds, deadline),
                     max_bytes=MAX_VIDEO_PAGE_BYTES,
                 )
                 item = parse_watch_video_metadata(
@@ -576,6 +699,15 @@ def _classify_video_ids_with_proxy(
                     feed_item=feed_by_id.get(video_id),
                 )
         items.append(item)
+        _run_guard(deadline=deadline, cancel_check=cancel_check)
+        _emit_progress(
+            progress_callback,
+            source=source,
+            phase="candidate_complete",
+            candidateIndex=index + 1,
+            candidateCount=len(candidates),
+            watchPages=watch_pages,
+        )
         expected_type = "short" if content_format == "shorts" else "long_form"
         if item["eligibility_status"] == "eligible" and item.get("content_type") == expected_type:
             eligible_count += 1
@@ -593,6 +725,11 @@ async def _discover_with_gpm(
     limit: int,
     timeout_seconds: float,
     content_format: str,
+    deadline: float | None = None,
+    cancel_check: Callable[[], None] | None = None,
+    progress_callback: Callable[[dict[str, Any]], None] | None = None,
+    candidate_limit: int = DISCOVERY_CANDIDATE_LIMIT,
+    max_watch_pages: int = DISCOVERY_CANDIDATE_LIMIT,
 ) -> list[dict]:
     if not str(gpm_profile_id or "").strip():
         raise CompetitorSourceUnavailable(
@@ -600,20 +737,44 @@ async def _discover_with_gpm(
         )
     channel_tab = "shorts" if content_format == "shorts" else "videos"
     target_url = f"https://www.youtube.com/channel/{channel_id}/{channel_tab}"
+    _run_guard(deadline=deadline, cancel_check=cancel_check)
     async with channel_scanner_service.channel_browser_session(
         gpm_profile_id,
         target_url=target_url,
-        timeout_seconds=timeout_seconds,
+        timeout_seconds=_remaining_timeout(timeout_seconds, deadline),
     ) as (context, _browser, _profile):
-        page = await context.new_page()
+        page = await _await_guarded(
+            context.new_page(),
+            timeout_seconds=timeout_seconds,
+            deadline=deadline,
+            cancel_check=cancel_check,
+        )
         try:
-            await page.goto(
-                target_url,
-                wait_until="domcontentloaded",
-                timeout=int(timeout_seconds * 1000),
+            await _await_guarded(
+                page.goto(
+                    target_url,
+                    wait_until="domcontentloaded",
+                    timeout=max(100, int(_remaining_timeout(timeout_seconds, deadline) * 1000)),
+                ),
+                timeout_seconds=timeout_seconds,
+                deadline=deadline,
+                cancel_check=cancel_check,
             )
-            await hb.async_human_pause(0.8, 1.9)
-            ids = extract_channel_video_ids((await page.content()).encode(), channel_id)
+            await _await_guarded(
+                hb.async_human_pause(0.0, min(1.9, _remaining_timeout(1.9, deadline))),
+                timeout_seconds=2.0,
+                deadline=deadline,
+                cancel_check=cancel_check,
+            )
+            page_content = await _await_guarded(
+                page.content(),
+                timeout_seconds=timeout_seconds,
+                deadline=deadline,
+                cancel_check=cancel_check,
+            )
+            ids = extract_channel_video_ids(page_content.encode(), channel_id)[
+                : max(1, int(candidate_limit))
+            ]
             if not ids:
                 raise CompetitorSourceUnavailable(
                     "gpm_browser",
@@ -621,7 +782,9 @@ async def _discover_with_gpm(
                 )
             items: list[dict] = []
             eligible_count = 0
-            for video_id in ids:
+            watch_pages = 0
+            for index, video_id in enumerate(ids):
+                _run_guard(deadline=deadline, cancel_check=cancel_check)
                 known = known_by_id.get(video_id)
                 if known and str(known.get("eligibility_status") or "") != "metadata_pending":
                     item = _known_video_record(
@@ -629,11 +792,36 @@ async def _discover_with_gpm(
                         discovery_source="gpm_browser",
                         feed_item=feed_by_id.get(video_id),
                     )
+                elif watch_pages >= max(0, int(max_watch_pages)):
+                    item = _pending_video_record(
+                        video_id,
+                        discovery_source="gpm_browser",
+                        feed_item=feed_by_id.get(video_id),
+                    )
                 else:
-                    await hb.async_human_pause(0.7, 2.0)
-                    response = await context.request.get(
-                        f"https://www.youtube.com/watch?v={video_id}",
-                        timeout=int(timeout_seconds * 1000),
+                    watch_pages += 1
+                    _emit_progress(
+                        progress_callback,
+                        source="gpm_browser",
+                        phase="watch_page",
+                        candidateIndex=index + 1,
+                        candidateCount=len(ids),
+                        watchPages=watch_pages,
+                    )
+                    await _await_guarded(
+                        hb.async_human_pause(0.0, min(2.0, _remaining_timeout(2.0, deadline))),
+                        timeout_seconds=2.1,
+                        deadline=deadline,
+                        cancel_check=cancel_check,
+                    )
+                    response = await _await_guarded(
+                        context.request.get(
+                            f"https://www.youtube.com/watch?v={video_id}",
+                            timeout=max(100, int(_remaining_timeout(timeout_seconds, deadline) * 1000)),
+                        ),
+                        timeout_seconds=timeout_seconds,
+                        deadline=deadline,
+                        cancel_check=cancel_check,
                     )
                     if not response.ok:
                         item = _pending_video_record(
@@ -642,14 +830,29 @@ async def _discover_with_gpm(
                             feed_item=feed_by_id.get(video_id),
                         )
                     else:
+                        response_body = await _await_guarded(
+                            response.body(),
+                            timeout_seconds=timeout_seconds,
+                            deadline=deadline,
+                            cancel_check=cancel_check,
+                        )
                         item = parse_watch_video_metadata(
-                            (await response.body()),
+                            response_body,
                             video_id=video_id,
                             expected_channel_id=channel_id,
                             discovery_source="gpm_browser",
                             feed_item=feed_by_id.get(video_id),
                         )
                 items.append(item)
+                _run_guard(deadline=deadline, cancel_check=cancel_check)
+                _emit_progress(
+                    progress_callback,
+                    source="gpm_browser",
+                    phase="candidate_complete",
+                    candidateIndex=index + 1,
+                    candidateCount=len(ids),
+                    watchPages=watch_pages,
+                )
                 expected_type = "short" if content_format == "shorts" else "long_form"
                 if item["eligibility_status"] == "eligible" and item.get("content_type") == expected_type:
                     eligible_count += 1
@@ -657,7 +860,10 @@ async def _discover_with_gpm(
                         break
             return items
         finally:
-            await page.close()
+            try:
+                await asyncio.wait_for(page.close(), timeout=2.0)
+            except Exception:
+                logger.debug("Radar GPM page close did not complete cleanly", exc_info=True)
 
 
 def discover_videos(
@@ -670,6 +876,11 @@ def discover_videos(
     use_rss: bool = True,
     known_videos: Iterable[dict] = (),
     content_format: str = "long",
+    deadline: float | None = None,
+    cancel_check: Callable[[], None] | None = None,
+    progress_callback: Callable[[dict[str, Any]], None] | None = None,
+    candidate_limit: int = DISCOVERY_CANDIDATE_LIMIT,
+    max_watch_pages: int = DISCOVERY_CANDIDATE_LIMIT,
 ) -> dict[str, Any]:
     """Discover uploads for one rule format with isolated automatic fallbacks."""
     if content_format not in {"long", "shorts"}:
@@ -679,6 +890,7 @@ def discover_videos(
         raise CompetitorRadarError("Channel ID đối thủ không hợp lệ.")
     if not parse_proxy_url(raw_proxy):
         raise CompetitorRadarError("Kênh đích chưa có proxy hợp lệ; Radar đã dừng an toàn.")
+    _run_guard(deadline=deadline, cancel_check=cancel_check)
 
     known_by_id = {
         str(item.get("youtube_video_id") or ""): item
@@ -694,7 +906,12 @@ def discover_videos(
                 raw_proxy,
                 timeout_seconds=timeout_seconds,
                 limit=BASELINE_VIDEO_COUNT,
+                deadline=deadline,
+                cancel_check=cancel_check,
+                progress_callback=progress_callback,
             )
+        except CompetitorDeadlineExceeded:
+            raise
         except CompetitorRadarError as exc:
             rss_error = str(exc)
     feed_by_id = {
@@ -703,15 +920,25 @@ def discover_videos(
 
     proxy_error = ""
     try:
+        _run_guard(deadline=deadline, cancel_check=cancel_check)
         opener = create_proxy_opener(raw_proxy, require_proxy=True)
         channel_tab = "shorts" if content_format == "shorts" else "videos"
         channel_page = _read_proxied_page(
             opener,
             f"https://www.youtube.com/channel/{clean_channel_id}/{channel_tab}",
-            timeout_seconds=timeout_seconds,
+            timeout_seconds=_remaining_timeout(timeout_seconds, deadline),
             max_bytes=MAX_CHANNEL_PAGE_BYTES,
         )
-        video_ids = extract_channel_video_ids(channel_page, clean_channel_id)
+        _run_guard(deadline=deadline, cancel_check=cancel_check)
+        video_ids = extract_channel_video_ids(channel_page, clean_channel_id)[
+            : max(1, int(candidate_limit))
+        ]
+        _emit_progress(
+            progress_callback,
+            source="proxy_html",
+            phase="channel_tab",
+            candidates=len(video_ids),
+        )
         items = _classify_video_ids_with_proxy(
             opener=opener,
             video_ids=video_ids,
@@ -722,6 +949,11 @@ def discover_videos(
             limit=limit,
             timeout_seconds=timeout_seconds,
             content_format=content_format,
+            deadline=deadline,
+            cancel_check=cancel_check,
+            progress_callback=progress_callback,
+            candidate_limit=candidate_limit,
+            max_watch_pages=max_watch_pages,
         )
         if items and any(
             item["eligibility_status"] != "metadata_pending" for item in items
@@ -737,6 +969,8 @@ def discover_videos(
             if not items
             else "Không thể xác minh metadata video qua Proxy HTML."
         )
+    except CompetitorDeadlineExceeded:
+        raise
     except CompetitorRadarError as exc:
         proxy_error = str(exc)
 
@@ -750,9 +984,17 @@ def discover_videos(
                 limit=limit,
                 timeout_seconds=timeout_seconds,
                 content_format=content_format,
+                deadline=deadline,
+                cancel_check=cancel_check,
+                progress_callback=progress_callback,
+                candidate_limit=candidate_limit,
+                max_watch_pages=max_watch_pages,
             )
         )
+    except CompetitorDeadlineExceeded:
+        raise
     except Exception as exc:
+        _run_guard(deadline=deadline, cancel_check=cancel_check)
         raise CompetitorSourceUnavailable(
             "gpm_browser",
             "Radar không thể đọc video đúng format qua RSS, Proxy HTML hoặc GPM. "

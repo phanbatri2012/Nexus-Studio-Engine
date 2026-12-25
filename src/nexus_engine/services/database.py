@@ -31,6 +31,7 @@ NULLABLE_PUBLICATION_CHANNEL_BACKUP_SUFFIX = ".pre_nullable_publication_channel.
 TRUST_READINESS_V1_MIGRATION = "trust_readiness_v1"
 TRUST_AUTOMATION_RESTORE_V1_MIGRATION = "trust_automation_restore_v1"
 NICHE_LEGACY_REMOVAL_V1_MIGRATION = "niche_legacy_removal_v1"
+NICHE_SINGLE_FORMAT_V1_MIGRATION = "niche_single_format_v1"
 
 VIDEO_STATUS_ACTIVE = "active"
 VIDEO_STATUS_ERROR = "error"
@@ -1489,6 +1490,9 @@ def init_db():
     except sqlite3.OperationalError:
         pass
     for column_definition in (
+        # SQLite rejects CURRENT_TIMESTAMP as an ALTER TABLE default. Existing
+        # rows receive an empty legacy value; new writes provide an explicit timestamp.
+        "created_at TEXT DEFAULT ''",
         "convert_to_vertical INTEGER DEFAULT 0",
         "default_tags_json TEXT DEFAULT '[]'",
         "upload_mode TEXT DEFAULT 'browser'",
@@ -1831,6 +1835,8 @@ def init_db():
             quota_credential_key TEXT NOT NULL DEFAULT '',
             failure_code TEXT NOT NULL DEFAULT '',
             failure_retryable INTEGER NOT NULL DEFAULT 0,
+            failed_stage TEXT NOT NULL DEFAULT '',
+            completion_kind TEXT NOT NULL DEFAULT '',
             started_at TEXT NOT NULL DEFAULT '',
             finished_at TEXT NOT NULL DEFAULT '',
             expires_at TEXT NOT NULL DEFAULT '',
@@ -1843,6 +1849,8 @@ def init_db():
         "quota_credential_key TEXT NOT NULL DEFAULT ''",
         "failure_code TEXT NOT NULL DEFAULT ''",
         "failure_retryable INTEGER NOT NULL DEFAULT 0",
+        "failed_stage TEXT NOT NULL DEFAULT ''",
+        "completion_kind TEXT NOT NULL DEFAULT ''",
     ):
         try:
             c.execute(f"ALTER TABLE niche_v2_scans ADD COLUMN {column_definition}")
@@ -2373,6 +2381,7 @@ def init_db():
     _migrate_channel_schedule_reservations_partial_unique(conn)
     _migrate_channel_publication_slots_15m_grid(conn)
     _remove_legacy_niche_research_schema(conn)
+    _migrate_niche_single_format(conn)
     _remove_orphan_video_dependencies(conn)
     _clean_existing_scripts_with_sanitizer(conn)
     conn.commit()
@@ -2431,6 +2440,93 @@ def _remove_legacy_niche_research_schema(conn: sqlite3.Connection) -> None:
     conn.execute(
         "INSERT INTO schema_migrations (name, applied_at) VALUES (?, ?)",
         (NICHE_LEGACY_REMOVAL_V1_MIGRATION, utc_now()),
+    )
+
+
+def _migrate_niche_single_format(conn: sqlite3.Connection) -> None:
+    """Remove unsupported multi-format scans without deleting user-owned state."""
+    applied = conn.execute(
+        "SELECT 1 FROM schema_migrations WHERE name = ?",
+        (NICHE_SINGLE_FORMAT_V1_MIGRATION,),
+    ).fetchone()
+    if applied:
+        return
+
+    rows = conn.execute(
+        "SELECT id, job_id, status, formats_json FROM niche_v2_scans"
+    ).fetchall()
+    candidates: list[tuple[str, str]] = []
+    blockers: list[str] = []
+    for scan_id_value, job_id_value, status_value, formats_json in rows:
+        try:
+            formats = json.loads(formats_json or "[]")
+        except (TypeError, json.JSONDecodeError):
+            formats = []
+        clean_formats = {
+            str(value) for value in formats if str(value) in {"long", "shorts"}
+        } if isinstance(formats, list) else set()
+        if len(clean_formats) <= 1:
+            continue
+        scan_id = str(scan_id_value)
+        status = str(status_value or "")
+        if status not in {"failed", "cancelled", "completed"}:
+            blockers.append(f"{scan_id}:{status or 'unknown'}")
+            continue
+        user_state = conn.execute(
+            """
+            SELECT 1
+            FROM niche_v2_opportunities
+            WHERE scan_id = ? AND (
+                shortlisted = 1 OR TRIM(user_label) <> '' OR TRIM(notes) <> ''
+                OR TRIM(handoff_json) NOT IN ('', '{}')
+            )
+            LIMIT 1
+            """,
+            (scan_id,),
+        ).fetchone()
+        watchlist_state = conn.execute(
+            """
+            SELECT 1
+            FROM niche_v2_watchlists w
+            WHERE w.last_refresh_scan_id = ?
+               OR w.opportunity_id IN (
+                    SELECT id FROM niche_v2_opportunities WHERE scan_id = ?
+               )
+            LIMIT 1
+            """,
+            (scan_id, scan_id),
+        ).fetchone()
+        if user_state or watchlist_state:
+            blockers.append(f"{scan_id}:user_data")
+            continue
+        candidates.append((scan_id, str(job_id_value or "")))
+
+    if blockers:
+        raise RuntimeError(
+            "Không thể xóa scan Niche hai-format vì có trạng thái cần bảo toàn: "
+            + ", ".join(sorted(blockers))
+        )
+
+    for scan_id, job_id in candidates:
+        conn.execute(
+            """
+            DELETE FROM niche_v2_evidence
+            WHERE opportunity_id IN (
+                SELECT id FROM niche_v2_opportunities WHERE scan_id = ?
+            )
+            """,
+            (scan_id,),
+        )
+        conn.execute("DELETE FROM niche_v2_opportunities WHERE scan_id = ?", (scan_id,))
+        conn.execute("DELETE FROM niche_v2_videos WHERE scan_id = ?", (scan_id,))
+        conn.execute("DELETE FROM niche_v2_channels WHERE scan_id = ?", (scan_id,))
+        conn.execute("DELETE FROM niche_v2_sources WHERE scan_id = ?", (scan_id,))
+        conn.execute("DELETE FROM niche_v2_scans WHERE id = ?", (scan_id,))
+        if job_id:
+            conn.execute("DELETE FROM system_jobs WHERE id = ?", (job_id,))
+    conn.execute(
+        "INSERT INTO schema_migrations (name, applied_at) VALUES (?, ?)",
+        (NICHE_SINGLE_FORMAT_V1_MIGRATION, utc_now()),
     )
 
 

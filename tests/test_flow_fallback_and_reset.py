@@ -809,3 +809,171 @@ def test_video_extension_preserves_short_intro_video_with_slowdown_then_hold():
     assert res_preserved["setpts_factor"] == 1.10
     # 7.23 - 4.032 * 1.10 = 7.23 - 4.4352 = 2.795s hold
     assert abs(res_preserved["hold_seconds"] - 2.795) < 0.01
+
+
+def test_reset_flow_terminal_scenes_includes_terminal_and_expired_scene_videos(monkeypatch):
+    upserts = []
+    artifacts = {
+        "scene:0": {"id": 1, "status": "completed", "path": "s0.png", "content_hash": "h0", "mime_type": "image/png", "metadata": {}},
+        "scene_video:8": {"id": 2, "status": "completed", "path": "v8.mp4", "content_hash": "hv8", "mime_type": "video/mp4", "metadata": {}},
+        "scene_video:9": {
+            "id": 3,
+            "status": "failed",
+            "path": "v9.mp4",
+            "content_hash": "hv9",
+            "mime_type": "video/mp4",
+            "metadata": {
+                "scene_index": 9,
+                "terminal": True,
+                "reason_code": "flow_video_wait_expired",
+                "error": "expired",
+                "queued_since": "2026-12-02T15:39:42+00:00",
+                "reconciliation_poll_count": 15,
+            },
+        },
+        "scene_video:10": {
+            "id": 4,
+            "status": "queued",
+            "path": "v10.mp4",
+            "content_hash": "hv10",
+            "mime_type": "video/mp4",
+            "metadata": {
+                "scene_index": 10,
+                "reason_code": "flow_video_pending",
+                "queued_since": "2026-12-02T15:41:06+00:00",
+                "flow_receipt": {
+                    "request_key": "req-10",
+                    "deadline_at": "2026-12-02T15:51:06+00:00",
+                },
+            },
+        },
+        "scene_video:11": {
+            "id": 5,
+            "status": "failed",
+            "path": "v11.mp4",
+            "content_hash": "hv11",
+            "mime_type": "video/mp4",
+            "metadata": {
+                "scene_index": 11,
+                "terminal": True,
+                "reason_code": "fallback_static",
+            },
+        },
+    }
+
+    monkeypatch.setattr(db, "list_latest_video_artifacts", lambda vid, prefixes: dict(artifacts))
+    monkeypatch.setattr(db, "upsert_video_artifact", lambda **kwargs: upserts.append(kwargs))
+
+    terminal = main._flow_terminal_scene_artifacts(516)
+    assert [atype for atype, _ in terminal] == ["scene_video:9"]
+
+    reset_count = main._reset_flow_terminal_scenes_for_manual_retry(516)
+    assert reset_count == 2
+    assert [item["artifact_type"] for item in upserts] == ["scene_video:9", "scene_video:10"]
+    for item in upserts:
+        assert item["status"] == "queued"
+        assert item["mime_type"] == "video/mp4"
+        assert item["metadata"]["flow_receipt"] is None
+        assert item["metadata"]["terminal"] is False
+        assert "queued_since" not in item["metadata"]
+        assert "reason_code" not in item["metadata"]
+
+
+@pytest.mark.anyio
+async def test_generate_scene_video_submits_when_queued_without_receipt(tmp_path, monkeypatch):
+    from pathlib import Path
+    from nexus_engine.services import video_production
+
+    start_frame = tmp_path / "start.png"
+    start_frame.write_bytes(b"start")
+    end_frame = tmp_path / "end.png"
+    end_frame.write_bytes(b"end")
+    target_path = tmp_path / "516_9_video_abcd1234.mp4"
+
+    monkeypatch.setattr(video_production, "SCENES_DIR", tmp_path)
+    monkeypatch.setattr(video_production, "_scene_video_hash", lambda *args: "abcd1234efgh")
+    monkeypatch.setattr(video_production, "_flow_mock_enabled", lambda: True)
+    monkeypatch.setattr(video_production, "probe_scene_video", lambda p: {"duration_seconds": 8.0, "width": 1280, "height": 720, "video_codec": "h264"})
+    monkeypatch.setattr(video_production, "_sha256_file", lambda p: "vid-sha-9")
+    monkeypatch.setattr(db, "upsert_video_artifact", lambda **kwargs: kwargs)
+    monkeypatch.setattr(db, "get_latest_video_artifact", lambda *args, **kwargs: None)
+
+    def fake_run(cmd, **kwargs):
+        Path(cmd[-1]).write_bytes(b"mp4" * 500)
+        return None
+
+    monkeypatch.setattr(video_production.subprocess, "run", fake_run)
+
+    artifact_snapshot = {
+        "scene_video:9": {
+            "id": 99,
+            "status": "queued",
+            "content_hash": "abcd1234efgh",
+            "path": str(target_path),
+            "metadata": {
+                "terminal": False,
+                "flow_receipt": None,
+                "manual_retry_epoch": 1,
+            },
+        }
+    }
+
+    res = await video_production._generate_scene_video_async(
+        video_id=516,
+        scene={"index": 9, "prompt": "scene 9 prompt", "duration": 8.0},
+        scene_count=11,
+        start_frame_path=start_frame,
+        end_frame_path=end_frame,
+        profile={},
+        settings={},
+        progress=lambda *args, **kwargs: None,
+        cancel_check=lambda: None,
+        worker=None,
+        force_new_project=False,
+        artifact_snapshot=artifact_snapshot,
+    )
+    assert res == target_path
+
+
+def test_get_render_status_syncs_completed_counts_on_error_job(monkeypatch):
+    monkeypatch.setattr(db, "get_video", lambda vid: {"id": vid, "prompt_version": "v1", "render_status": "error"})
+    monkeypatch.setattr(db, "get_latest_video_artifact", lambda vid, atype: None)
+    monkeypatch.setattr(
+        db,
+        "list_system_jobs",
+        lambda video_id, limit=None: [
+            {
+                "id": "flow-err-1",
+                "job_type": "flow_media_generation",
+                "status": "error",
+                "error": "expired",
+                "result": {
+                    "flow_media_progress": {
+                        "phase": "videos",
+                        "images_total": 165,
+                        "images_completed": 165,
+                        "videos_total": 11,
+                        "videos_completed": 0,
+                    }
+                },
+            }
+        ],
+    )
+    monkeypatch.setattr(
+        main,
+        "_check_video_media_readiness",
+        lambda vid: {
+            "all_base_images_ready": True,
+            "total_scenes": 165,
+            "total_images": 165,
+            "completed_images": 165,
+            "total_videos": 11,
+            "completed_videos": 9,
+            "completed_base_images": 165,
+            "requested_intro_videos": 11,
+            "completed_intro_videos": 9,
+        },
+    )
+    status = main.get_render_status(516)
+    assert status["job"]["flow_media_progress"]["videos_completed"] == 9
+    assert status["media_readiness"]["completed_videos"] == 9

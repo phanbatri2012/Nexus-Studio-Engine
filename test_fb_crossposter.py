@@ -2126,6 +2126,59 @@ Câu chuyện về vị tướng quả cảm.
             )
 
 
+    def test_validate_fb_network_isolation_allows_direct_local_ip_for_fanpage(self):
+        item = {"target_page_id": "page-123", "youtube_id": "yt-abc"}
+        settings = {
+            "target_gpm_profile_id": "fb-no-proxy",
+            "source_gpm_profile_id": "yt-with-proxy",
+        }
+
+        def fake_get_proxy(profile_id: str):
+            return "http://src-proxy:8080" if profile_id == "yt-with-proxy" else None
+
+        with patch.object(fb_crossposter_service, "_get_proxy_for_gpm_profile", side_effect=fake_get_proxy):
+            result = fb_crossposter_service.validate_fb_network_isolation(
+                item, settings, require_source=True
+            )
+            self.assertIsNone(result["target_proxy"])
+            self.assertEqual(result["source_proxy"], "http://src-proxy:8080")
+
+            with self.assertRaises(fb_crossposter_service.FBProxyRequiredError):
+                fb_crossposter_service.validate_fb_network_isolation(
+                    item,
+                    {"target_gpm_profile_id": "fb-no-proxy", "source_gpm_profile_id": "yt-no-proxy"},
+                    require_source=True,
+                )
+
+    def test_sync_meta_calendar_occupancy_allows_direct_local_ip_when_profile_has_no_proxy(self):
+        async def fake_read_calendar(**kwargs):
+            return {"verified": True, "slots": [], "source": "meta_calendar"}
+
+        with (
+            patch.object(
+                db,
+                "get_fb_crossposter_runtime_settings",
+                return_value={
+                    "target_fb_page_id": "page-123",
+                    "target_gpm_profile_id": "fb-no-proxy",
+                    "publication_timezone": "Asia/Ho_Chi_Minh",
+                },
+            ),
+            patch.object(fb_crossposter_service, "_get_proxy_for_gpm_profile", return_value=None),
+            patch(
+                "nexus_engine.services.fb_reels_browser_service.read_meta_calendar_occupancy_via_gpm",
+                side_effect=fake_read_calendar,
+            ),
+            patch.object(db, "replace_fb_meta_calendar_occupancy", return_value=0),
+        ):
+            result = fb_crossposter_service.sync_meta_calendar_preflight(
+                "page-123", recalculate_schedule=False
+            )
+
+        self.assertTrue(result["verified"])
+        self.assertEqual(result["target_page_id"], "page-123")
+
+
 if __name__ == "__main__":
     unittest.main()
 

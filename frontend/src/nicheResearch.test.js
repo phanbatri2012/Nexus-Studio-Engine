@@ -60,3 +60,16 @@ test('keeps comparison, watchlist, and Radar handoff bounded and manual', async 
   assert.match(source, /scanAction\(['"]cancel['"]\)/)
   assert.match(source, /scanAction\(['"]resume['"]\)/)
 })
+
+
+test('keeps scan polling timed, bounded, and terminal-aware', async () => {
+  const source = await readFile(new URL('./NicheResearch.jsx', import.meta.url), 'utf8')
+
+  assert.match(source, /new AbortController\(\)/)
+  assert.match(source, /controller\.abort\(\), 10000/)
+  assert.match(source, /attempts >= 210/)
+  assert.match(source, /failures >= 3/)
+  assert.match(source, /ACTIVE_STATUSES\.has\(value\.status\)/)
+  assert.match(source, /setTimeout\(poll, 4000\)/)
+  assert.match(source, /Refresh/)
+})

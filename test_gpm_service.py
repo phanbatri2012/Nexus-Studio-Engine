@@ -262,7 +262,11 @@ def test_gpm_already_open_handling():
     mock_resp = {"success": False, "data": None, "message": "ALREADY_OPEN"}
     with patch("nexus_engine.services.gpm_service._request_gpm_api", return_value=mock_resp), \
          patch("nexus_engine.services.gpm_service.find_running_gpm_profile_coordinates", return_value=None):
-        info = gpm_service.start_gpm_profile("p_already_open", require_cdp=False)
+        info = gpm_service.start_gpm_profile(
+            "p_already_open",
+            require_cdp=False,
+            skip_proxy_check=True,
+        )
         assert info["success"] is True
         assert info["status"] == "already_open"
         assert info["already_running_no_cdp"] is True
@@ -271,7 +275,11 @@ def test_gpm_already_open_handling():
     with patch("nexus_engine.services.gpm_service._request_gpm_api", return_value=mock_resp) as request_api, \
          patch("nexus_engine.services.gpm_service.find_running_gpm_profile_coordinates", return_value=None), \
          patch("nexus_engine.services.gpm_service.kill_gpm_profile_processes") as kill_processes:
-        cdp_info = gpm_service.start_gpm_profile("p_preserve", require_cdp=True)
+        cdp_info = gpm_service.start_gpm_profile(
+            "p_preserve",
+            require_cdp=True,
+            skip_proxy_check=True,
+        )
         assert cdp_info["already_running_no_cdp"] is True
         assert request_api.call_count == 1
         kill_processes.assert_not_called()

@@ -44,6 +44,16 @@ test('ChannelManager renders Unified Profile options grouping Local (Cốc Cốc
   assert.match(channelManagerSource, /Profiles GPM-Login/)
 })
 
+test('Facebook cards expose safe GPM profile reassignment without sending a token', () => {
+  assert.match(channelManagerSource, /Sửa Profile GPM/)
+  assert.match(channelManagerSource, /saveFacebookProfileEdit/)
+  assert.match(channelManagerSource, /target_gpm_profile_id: selectedGpm\.id/)
+  assert.doesNotMatch(
+    channelManagerSource.match(/saveFacebookProfileEdit[\s\S]*?const openFacebookInGpm/)?.[0] || '',
+    /target_access_token/
+  )
+})
+
 test('ChannelManager and YouTubeChannelSettings preserve unsaved form inputs on window focus', () => {
   const ytSettingsSource = readFileSync(
     new URL('./YouTubeChannelSettings.jsx', import.meta.url),
@@ -60,4 +70,3 @@ test('ChannelManager and YouTubeChannelSettings preserve unsaved form inputs on 
   assert.match(ytSettingsSource, /client_secret: previous\.client_secret/)
   assert.match(ytSettingsSource, /if \(!isFocus\)\s*\{\s*setGpmConfig\(configData\)/)
 })
-

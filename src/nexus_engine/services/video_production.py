@@ -3212,6 +3212,7 @@ async def _generate_scene_video_async(
         not force_new_project
         and existing
         and existing.get("content_hash") == content_hash
+        and receipt.get("request_key")
         and (
             existing.get("status") == "queued"
             or (
@@ -3490,7 +3491,7 @@ async def _generate_scene_video_async(
             raise FlowFrameAttachmentError(
                 f"Thiếu end frame cho video scene {scene['index']}; cần đủ cặp ảnh gối đầu."
             )
-        if pending_expired:
+        if pending_expired and _flow_mock_enabled():
             raise FlowVideoPending(
                 f"Video scene {scene.get('index')} đã quá thời hạn đối soát.",
                 reason_code="flow_video_wait_pending",
@@ -5049,6 +5050,14 @@ def generate_scene_media(
                                     scene_index,
                                     existing_video_path,
                                 )
+                                emit_progress(
+                                    base_image_paths,
+                                    video_paths,
+                                    pending_images,
+                                    pending_videos,
+                                    summary["fallback_count"],
+                                    phase="videos",
+                                )
                                 continue
                     except Exception as probe_err:
                         logger.warning(
@@ -5095,13 +5104,37 @@ def generate_scene_media(
                         video_hashes.add(_sha256_file(video_path))
                         summary["generated_count"] += 1
                         record_duration_quality(scene_index, completed_artifact)
+                        emit_progress(
+                            base_image_paths,
+                            video_paths,
+                            pending_images,
+                            pending_videos,
+                            summary["fallback_count"],
+                            phase="videos",
+                        )
                         break
                     except Exception as exc:
                         if isinstance(exc, FlowVideoPending):
                             refresh_artifact(artifact_type)
                             append_pending(pending_videos, exc, scene_index)
+                            emit_progress(
+                                base_image_paths,
+                                video_paths,
+                                pending_images,
+                                pending_videos,
+                                summary["fallback_count"],
+                                phase="videos",
+                            )
                             break
                         refresh_artifact(artifact_type)
+                        emit_progress(
+                            base_image_paths,
+                            video_paths,
+                            pending_images,
+                            pending_videos,
+                            summary["fallback_count"],
+                            phase="videos",
+                        )
                         raise
             summary["fallback_count"] = len(summary["fallback_scenes"])
             emit_progress(

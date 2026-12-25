@@ -841,7 +841,7 @@ class NicheV2ScanCreate(BaseModel):
     market_timezone: str = Field(
         default="Asia/Ho_Chi_Minh", alias="marketTimezone", min_length=3, max_length=80
     )
-    formats: List[Literal["long", "shorts"]] = Field(min_length=1, max_length=2)
+    formats: List[Literal["long", "shorts"]] = Field(min_length=1, max_length=1)
     published_within_days: int = Field(default=120, alias="publishedWithinDays", ge=30, le=365)
     new_channel_max_age_days: int = Field(default=365, alias="newChannelMaxAgeDays", ge=30, le=730)
     small_channel_max_subscribers: int = Field(
@@ -10627,6 +10627,23 @@ def _competitor_radar_scheduler() -> None:
             )
 
 
+def _niche_v2_error_response(
+    exc: niche_research_v2.NicheV2Error,
+    *,
+    status_code: int,
+) -> JSONResponse:
+    return JSONResponse(
+        status_code=status_code,
+        content={
+            "detail": security_logging.redact_sensitive(str(exc)),
+            "code": str(getattr(exc, "code", "niche_error") or "niche_error"),
+            "retryable": bool(getattr(exc, "retryable", False)),
+            "stage": str(getattr(exc, "stage", "") or ""),
+        },
+        headers={"Cache-Control": "no-store"},
+    )
+
+
 @app.get("/api/niche-research/v2/capabilities")
 def get_niche_v2_capabilities(
     response: Response,
@@ -10636,7 +10653,7 @@ def get_niche_v2_capabilities(
     try:
         return niche_research_v2.capabilities(channel_id)
     except niche_research_v2.NicheV2Error as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return _niche_v2_error_response(exc, status_code=400)
 
 
 @app.get("/api/niche-research/v2/score-catalog")
@@ -10658,7 +10675,7 @@ def patch_niche_v2_settings(request: NicheV2SettingsUpdate, response: Response):
     try:
         return niche_research_v2.update_settings(**values)
     except niche_research_v2.NicheV2Error as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
+        return _niche_v2_error_response(exc, status_code=409)
 
 
 @app.post("/api/niche-research/v2/scans")
@@ -10678,7 +10695,7 @@ def create_niche_v2_scan(request: NicheV2ScanCreate, response: Response):
             small_channel_max_subscribers=request.small_channel_max_subscribers,
         )
     except niche_research_v2.NicheV2Error as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
+        return _niche_v2_error_response(exc, status_code=409)
 
 
 @app.get("/api/niche-research/v2/scans")
@@ -10702,7 +10719,7 @@ def cancel_niche_v2_scan(scan_id: str, response: Response):
     try:
         return niche_research_v2.request_cancel(scan_id)
     except niche_research_v2.NicheV2Error as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
+        return _niche_v2_error_response(exc, status_code=409)
 
 
 @app.post("/api/niche-research/v2/scans/{scan_id}/resume")
@@ -10711,7 +10728,7 @@ def resume_niche_v2_scan(scan_id: str, response: Response):
     try:
         return niche_research_v2.resume_scan(scan_id)
     except niche_research_v2.NicheV2Error as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
+        return _niche_v2_error_response(exc, status_code=409)
 
 
 @app.get("/api/niche-research/v2/scans/{scan_id}/opportunities")
@@ -11524,26 +11541,42 @@ class FlowCheckpointNotRecoverableError(ValueError):
 def _flow_terminal_scene_artifacts(video_id: int) -> list[tuple[str, dict]]:
     terminal_artifacts: list[tuple[str, dict]] = []
     for artifact_type, artifact in db.list_latest_video_artifacts(
-        video_id, ("scene:",)
+        video_id, ("scene:", "scene_video:")
     ).items():
         metadata = artifact.get("metadata") or {}
         if artifact.get("status") != "failed":
             continue
+        reason_code = str(metadata.get("reason_code") or "")
+        if artifact_type.startswith("scene_video:") and reason_code == "fallback_static":
+            continue
         if not (
             metadata.get("terminal") is True
-            or str(metadata.get("reason_code") or "")
-            in {"flow_max_attempts_exceeded", "flow_image_needs_attention"}
+            or reason_code
+            in {
+                "flow_max_attempts_exceeded",
+                "flow_image_needs_attention",
+                "flow_video_wait_expired",
+            }
         ):
             continue
         terminal_artifacts.append((artifact_type, artifact))
 
-    def scene_index(item: tuple[str, dict]) -> int:
+    def scene_index(item: tuple[str, dict]) -> tuple[int, int]:
         artifact_type, artifact = item
         metadata = artifact.get("metadata") or {}
         try:
-            return max(0, int(metadata.get("index", artifact_type.split(":", 1)[1])))
+            idx = max(
+                0,
+                int(
+                    metadata.get(
+                        "scene_index",
+                        metadata.get("index", artifact_type.split(":", 1)[1]),
+                    )
+                ),
+            )
         except (IndexError, TypeError, ValueError):
-            return 0
+            idx = 0
+        return (idx, 0 if artifact_type.startswith("scene:") else 1)
 
     return sorted(terminal_artifacts, key=scene_index)
 
@@ -11680,13 +11713,27 @@ def _reset_flow_terminal_scenes_for_manual_retry(video_id: int) -> int:
         )
     )
     for artifact_type, artifact in db.list_latest_video_artifacts(
-        video_id, ("scene:",)
+        video_id, ("scene:", "scene_video:")
     ).items():
         if artifact_type in terminal_types:
             continue
         if artifact.get("status") not in {"queued", "retry_wait"}:
             continue
         metadata = artifact.get("metadata") or {}
+        if artifact_type.startswith("scene_video:"):
+            receipt = metadata.get("flow_receipt")
+            receipt = receipt if isinstance(receipt, dict) else {}
+            request_key = str(receipt.get("request_key") or "").strip()
+            deadline_raw = str(receipt.get("deadline_at") or "").strip()
+            expired = not request_key
+            if not expired and deadline_raw:
+                try:
+                    expired = video_production._seconds_until(deadline_raw) <= 0
+                except Exception:
+                    expired = False
+            if expired:
+                artifacts_to_reset.append((artifact_type, artifact))
+            continue
         try:
             sub_count = int(
                 metadata.get("submission_count")
@@ -11735,13 +11782,17 @@ def _reset_flow_terminal_scenes_for_manual_retry(video_id: int) -> int:
         metadata.pop("error", None)
         metadata.pop("failure_stage", None)
         metadata.pop("reason_code", None)
+        metadata.pop("fallback_reason_code", None)
+        metadata.pop("queued_since", None)
+        metadata.pop("reconciliation_poll_count", None)
+        default_mime = "video/mp4" if artifact_type.startswith("scene_video:") else "image/png"
         db.upsert_video_artifact(
             video_id=video_id,
             artifact_type=artifact_type,
             path=str(artifact.get("path") or ""),
             content_hash=str(artifact.get("content_hash") or ""),
             status="queued",
-            mime_type=str(artifact.get("mime_type") or "image/png"),
+            mime_type=str(artifact.get("mime_type") or default_mime),
             metadata=metadata,
         )
     return len(artifacts_to_reset)
@@ -17455,6 +17506,23 @@ def get_render_status(video_id: int):
         else None
     )
 
+    media_readiness = _check_video_media_readiness(video_id)
+    if (
+        (is_error or is_canceled)
+        and isinstance(render_job_summary, dict)
+        and isinstance(render_job_summary.get("flow_media_progress"), dict)
+        and render_job_summary["flow_media_progress"]
+    ):
+        fmp = render_job_summary["flow_media_progress"]
+        fmp["images_completed"] = max(
+            int(fmp.get("images_completed") or 0),
+            int(media_readiness.get("completed_images") or 0),
+        )
+        fmp["videos_completed"] = max(
+            int(fmp.get("videos_completed") or 0),
+            int(media_readiness.get("completed_videos") or 0),
+        )
+
     return {
         "video_id": video_id,
         "production_progress": str(video.get("production_progress") or ""),
@@ -17472,7 +17540,7 @@ def get_render_status(video_id: int):
         "mp4_artifact": safe_mp4_artifact,
         "mp4_details": mp4_details,
         "job": render_job_summary,
-        "media_readiness": _check_video_media_readiness(video_id),
+        "media_readiness": media_readiness,
     }
 
 

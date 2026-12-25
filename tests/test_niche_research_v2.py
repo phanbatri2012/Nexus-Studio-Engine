@@ -240,6 +240,136 @@ class TestNicheV2Persistence(unittest.TestCase):
         self.assertEqual(preserved[0], "legacy-session")
         self.assertIsNone(marker)
 
+    def test_single_format_migration_removes_safe_terminal_scan_and_children(self):
+        now = db.utc_now()
+        db.create_system_job(
+            job_id="job-multi-format",
+            job_type="niche_research_v2_scan",
+            payload={"scanId": "scan-multi-format"},
+            status="failed",
+            title="Old multi-format scan",
+        )
+        with sqlite3.connect(self.db_path) as conn:
+            conn.execute(
+                "DELETE FROM schema_migrations WHERE name = ?",
+                (db.NICHE_SINGLE_FORMAT_V1_MIGRATION,),
+            )
+            conn.execute(
+                """
+                INSERT INTO niche_v2_scans (
+                    id, job_id, channel_id, mode, formats_json, status,
+                    created_at, updated_at
+                ) VALUES ('scan-multi-format', 'job-multi-format', ?, 'discover',
+                          '["long","shorts"]', 'failed', ?, ?)
+                """,
+                (self.channel_id, now, now),
+            )
+            conn.execute(
+                """
+                INSERT INTO niche_v2_sources (
+                    scan_id, source_type, source_key, captured_at, expires_at
+                ) VALUES ('scan-multi-format', 'mostPopular', 'market-anchor', ?, ?)
+                """,
+                (now, "2099-01-01T00:00:00+00:00"),
+            )
+            conn.execute(
+                """
+                INSERT INTO niche_v2_opportunities (
+                    id, scan_id, topic_key, label, content_format,
+                    captured_at, expires_at, created_at, updated_at
+                ) VALUES ('op-multi-format', 'scan-multi-format', 'topic', 'Topic',
+                          'long', ?, '2099-01-01T00:00:00+00:00', ?, ?)
+                """,
+                (now, now, now),
+            )
+            conn.execute(
+                """
+                INSERT INTO niche_v2_evidence (
+                    opportunity_id, source, evidence_type, captured_at, expires_at
+                ) VALUES ('op-multi-format', 'youtube_data', 'video', ?,
+                          '2099-01-01T00:00:00+00:00')
+                """,
+                (now,),
+            )
+            conn.execute(
+                """
+                INSERT INTO niche_v2_credential_quota_ledger (
+                    period_key, credential_key, used_units, reserved_units, updated_at
+                ) VALUES ('2026-12-03', 'credential-key', 704, 0, ?)
+                """,
+                (now,),
+            )
+
+        db.init_db()
+
+        with sqlite3.connect(self.db_path) as conn:
+            scan_count = conn.execute(
+                "SELECT COUNT(*) FROM niche_v2_scans WHERE id = 'scan-multi-format'"
+            ).fetchone()[0]
+            source_count = conn.execute(
+                "SELECT COUNT(*) FROM niche_v2_sources WHERE scan_id = 'scan-multi-format'"
+            ).fetchone()[0]
+            opportunity_count = conn.execute(
+                "SELECT COUNT(*) FROM niche_v2_opportunities WHERE id = 'op-multi-format'"
+            ).fetchone()[0]
+            evidence_count = conn.execute(
+                "SELECT COUNT(*) FROM niche_v2_evidence WHERE opportunity_id = 'op-multi-format'"
+            ).fetchone()[0]
+            ledger = conn.execute(
+                "SELECT used_units FROM niche_v2_credential_quota_ledger "
+                "WHERE period_key = '2026-12-03' AND credential_key = 'credential-key'"
+            ).fetchone()
+            marker = conn.execute(
+                "SELECT 1 FROM schema_migrations WHERE name = ?",
+                (db.NICHE_SINGLE_FORMAT_V1_MIGRATION,),
+            ).fetchone()
+        self.assertEqual((scan_count, source_count, opportunity_count, evidence_count), (0, 0, 0, 0))
+        self.assertEqual(ledger[0], 704)
+        self.assertIsNotNone(marker)
+        self.assertIsNone(db.get_system_job("job-multi-format"))
+
+    def test_single_format_migration_fails_closed_for_active_or_user_owned_scan(self):
+        now = db.utc_now()
+        with sqlite3.connect(self.db_path) as conn:
+            conn.execute(
+                "DELETE FROM schema_migrations WHERE name = ?",
+                (db.NICHE_SINGLE_FORMAT_V1_MIGRATION,),
+            )
+            for scan_id, status in (("scan-active", "running"), ("scan-notes", "failed")):
+                conn.execute(
+                    """
+                    INSERT INTO niche_v2_scans (
+                        id, job_id, channel_id, mode, formats_json, status,
+                        created_at, updated_at
+                    ) VALUES (?, ?, ?, 'discover', '["long","shorts"]', ?, ?, ?)
+                    """,
+                    (scan_id, f"job-{scan_id}", self.channel_id, status, now, now),
+                )
+            conn.execute(
+                """
+                INSERT INTO niche_v2_opportunities (
+                    id, scan_id, topic_key, label, content_format, notes,
+                    captured_at, expires_at, created_at, updated_at
+                ) VALUES ('op-notes', 'scan-notes', 'topic-notes', 'Topic', 'long',
+                          'keep this', ?, '2099-01-01T00:00:00+00:00', ?, ?)
+                """,
+                (now, now, now),
+            )
+
+        with self.assertRaisesRegex(RuntimeError, "scan-active:active|scan-notes:user_data"):
+            db.init_db()
+
+        with sqlite3.connect(self.db_path) as conn:
+            preserved = conn.execute(
+                "SELECT COUNT(*) FROM niche_v2_scans WHERE id IN ('scan-active', 'scan-notes')"
+            ).fetchone()[0]
+            marker = conn.execute(
+                "SELECT 1 FROM schema_migrations WHERE name = ?",
+                (db.NICHE_SINGLE_FORMAT_V1_MIGRATION,),
+            ).fetchone()
+        self.assertEqual(preserved, 2)
+        self.assertIsNone(marker)
+
     def test_disabling_approval_requires_explicit_purge(self):
         niche.update_settings(
             analytics_approved=True,
@@ -297,11 +427,91 @@ class TestNicheV2Persistence(unittest.TestCase):
         self.assertEqual(niche.quota_status(self.channel_id)["reservedUnits"], 380)
         self.assertNotIn("checkpoint", scan)
 
+    def test_create_scan_service_requires_exactly_one_valid_format(self):
+        for formats in ([], ["long", "shorts"], ["unknown"], ["long", "unknown"]):
+            with self.subTest(formats=formats), self.assertRaisesRegex(
+                niche.NicheV2Error, "đúng một format"
+            ):
+                niche.create_scan(
+                    channel_id=self.channel_id, mode="discover", region_code="VN",
+                    language_code="vi", market_timezone="Asia/Ho_Chi_Minh",
+                    formats=formats, seeds=[], published_within_days=120,
+                    new_channel_max_age_days=365, small_channel_max_subscribers=100_000,
+                )
+
     def test_quota_reservation_fails_closed_above_daily_limit(self):
         _channel, credential_key = niche._quota_context(self.channel_id)
         niche._reserve_quota(credential_key, 1_900)
         with self.assertRaises(niche.NicheV2Error):
             niche._reserve_quota(credential_key, 101)
+
+    def test_preflight_probes_proxy_gpm_mapping_and_oauth_through_proxy(self):
+        channel = {
+            "id": self.channel_id,
+            "status": "connected",
+            "scope": "https://www.googleapis.com/auth/youtube.readonly",
+            "access_token_encrypted": "encrypted",
+            "refresh_token_encrypted": "refresh-encrypted",
+            "gpm_profile_id": "gpm-1",
+            "gpm_proxy_info": "http://user:pass@127.0.0.1:9000",
+        }
+
+        class ProbeResponse:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def read(self, _limit):
+                return b""
+
+        class ProbeOpener:
+            def open(self, request, timeout):
+                self.request = request
+                self.timeout = timeout
+                return ProbeResponse()
+
+        opener = ProbeOpener()
+        with patch.object(niche, "create_proxy_opener", return_value=opener), patch.object(
+            niche.gpm_service,
+            "get_gpm_profile_detail",
+            return_value={"id": "gpm-1", "raw_proxy": "127.0.0.1:9000:user:pass"},
+        ), patch.object(
+            niche.youtube_comments, "access_token_for_channel", return_value="access-token"
+        ) as refresh:
+            result = niche._probe_preflight(channel)
+
+        self.assertEqual(result["proxy"]["status"], "complete")
+        self.assertEqual(result["gpm"]["status"], "complete")
+        self.assertEqual(result["oauth"]["status"], "complete")
+        self.assertEqual(opener.timeout, 10)
+        refresh.assert_called_once()
+        self.assertEqual(refresh.call_args.kwargs["proxy"], channel["gpm_proxy_info"])
+
+    def test_preflight_fails_closed_for_proxy_or_gpm_mismatch(self):
+        channel = {
+            "id": self.channel_id,
+            "status": "connected",
+            "scope": "https://www.googleapis.com/auth/youtube.readonly",
+            "access_token_encrypted": "encrypted",
+            "gpm_profile_id": "gpm-1",
+            "gpm_proxy_info": "http://127.0.0.1:9000",
+        }
+        with patch.object(
+            niche, "create_proxy_opener", side_effect=OSError("secret proxy detail")
+        ), patch.object(
+            niche.gpm_service,
+            "get_gpm_profile_detail",
+            return_value={"id": "gpm-1", "raw_proxy": "127.0.0.1:9001:user:pass"},
+        ), patch.object(niche.youtube_comments, "access_token_for_channel") as refresh:
+            result = niche._probe_preflight(channel)
+
+        self.assertEqual(result["proxy"]["reason"], "proxy_probe_failed")
+        self.assertEqual(result["gpm"]["reason"], "gpm_proxy_mismatch")
+        self.assertEqual(result["oauth"]["status"], "unavailable")
+        self.assertNotIn("secret", json.dumps(result))
+        refresh.assert_not_called()
 
     def test_interrupted_scans_are_paused_and_quota_is_released(self):
         ready = {
@@ -415,6 +625,23 @@ class TestNicheV2Persistence(unittest.TestCase):
         self.assertEqual(refreshed["callLedger"]["attempts"], 0)
         self.assertEqual(refreshed["callLedger"]["cacheHits"], 1)
 
+    def test_expired_deadline_does_not_charge_or_start_network(self):
+        scan = self._create_scan()
+        with patch.object(niche, "create_proxy_opener") as opener:
+            with self.assertRaises(niche.ScanDeadlineExceeded):
+                niche._cached_api_json(
+                    scan["id"],
+                    "videos",
+                    {"part": "snippet", "id": "deadline-video"},
+                    token="secret",
+                    proxy="http://127.0.0.1:9000",
+                    deadline=time.monotonic() - 1,
+                )
+        opener.assert_not_called()
+        refreshed = niche.get_scan(scan["id"], include_opportunities=False)
+        self.assertEqual(refreshed["quotaSpent"], 0)
+        self.assertEqual(refreshed["callLedger"]["attempts"], 0)
+
     def test_non_retryable_404_is_charged_once_and_safely_structured(self):
         scan = self._create_scan()
 
@@ -508,6 +735,171 @@ class TestNicheV2Persistence(unittest.TestCase):
         self.assertEqual(refreshed["sourceStatus"]["formatVerification"], "not_run")
         with niche._active_lock:
             self.assertNotIn(scan["id"], niche._active_scans)
+
+    def test_video_without_view_count_remains_unknown_instead_of_zero(self):
+        self.assertIsNone(
+            niche._video_from_api(
+                {
+                    "id": "missingview1",
+                    "snippet": {
+                        "channelId": "UC0000000000000000000001",
+                        "title": "Missing upstream statistics",
+                        "publishedAt": "2026-01-01T00:00:00Z",
+                    },
+                    "statistics": {},
+                },
+                content_format="long",
+                source_groups=["query:test"],
+                is_anchor=False,
+            )
+        )
+
+    def test_verification_budget_exhaustion_reuses_checkpoint_as_partial(self):
+        scan = self._create_scan(seeds=["travel"])
+        checkpoint = {
+            "verification": {
+                "format": "long",
+                "processedChannels": ["UC0000000000000000000001"],
+                "successfulChannels": ["UC0000000000000000000001"],
+                "verifiedFormatById": {"video-one01": "long"},
+                "verificationSource": {"video-one01": "proxy_html"},
+                "candidateVideos": 1,
+                "unknownVideos": 0,
+                "failures": 0,
+                "proxyFailures": 0,
+                "gpmFallbacks": 0,
+                "capturedAt": db.utc_now(),
+            }
+        }
+        niche._update_scan(scan["id"], checkpoint=checkpoint)
+        scan = niche.get_scan(
+            scan["id"], include_opportunities=False, include_checkpoint=True
+        )
+        source_items = [
+            {
+                "id": "video-one01",
+                "snippet": {"channelId": "UC0000000000000000000001"},
+                "statistics": {"viewCount": "1000"},
+            },
+            {
+                "id": "video-two02",
+                "snippet": {"channelId": "UC0000000000000000000002"},
+                "statistics": {"viewCount": "900"},
+            },
+        ]
+        groups = {
+            "video-one01": {"query:travel"},
+            "video-two02": {"query:travel"},
+        }
+        channel_items = [
+            {
+                "id": channel_id,
+                "snippet": {"title": channel_id, "publishedAt": "2025-01-01T00:00:00Z"},
+                "statistics": {"subscriberCount": "1000", "videoCount": "20", "viewCount": "50000"},
+            }
+            for channel_id in ("UC0000000000000000000001", "UC0000000000000000000002")
+        ]
+        video_items = [
+            {
+                "id": "video-one01",
+                "snippet": {
+                    "channelId": "UC0000000000000000000001",
+                    "title": "Tokyo travel guide",
+                    "publishedAt": "2026-11-01T00:00:00Z",
+                    "liveBroadcastContent": "none",
+                    "categoryId": "19",
+                    "defaultLanguage": "ko",
+                },
+                "contentDetails": {"duration": "PT10M"},
+                "statistics": {"viewCount": "1000"},
+            }
+        ]
+
+        def batch_items(_scan_id, endpoint, _ids, _part, **_kwargs):
+            return channel_items if endpoint == "channels" else video_items
+
+        with patch.object(niche, "_batch_api_items", side_effect=batch_items), patch.object(
+            niche.competitor_radar, "discover_videos"
+        ) as radar:
+            videos, channels, result = niche._collect_verified_videos(
+                scan,
+                source_items,
+                groups,
+                token="secret",
+                proxy="http://127.0.0.1:9000",
+                gpm_profile_id="gpm-1",
+                deadline=time.monotonic() + 10,
+                verification_deadline=time.monotonic() - 1,
+            )
+
+        radar.assert_not_called()
+        self.assertEqual([item["video_id"] for item in videos], ["video-one01"])
+        self.assertEqual(len(channels), 2)
+        self.assertEqual(result["formatVerification"], "partial")
+        self.assertEqual(result["budgetExhausted"], "1")
+        refreshed = niche.get_scan(scan["id"], include_opportunities=False)
+        self.assertEqual(refreshed["callLedger"]["verification"]["verifiedVideos"], 1)
+        self.assertEqual(refreshed["warnings"][0]["code"], "verification_budget_exhausted")
+
+    def test_pipeline_classifies_missing_verified_format_evidence(self):
+        scan = self._create_scan(seeds=["travel"])
+        with patch.object(
+            niche.youtube_comments, "access_token_for_channel", return_value="token"
+        ), patch.object(
+            niche,
+            "_discover_sources",
+            return_value=([{"id": "source-video"}], {"source-video": {"query:travel"}}, []),
+        ), patch.object(
+            niche,
+            "_collect_verified_videos",
+            return_value=([], [], {"formatVerification": "unavailable"}),
+        ):
+            niche._run_pipeline(scan["id"])
+
+        refreshed = niche.get_scan(scan["id"], include_opportunities=False)
+        self.assertEqual(refreshed["status"], "failed")
+        self.assertEqual(refreshed["failureCode"], "no_verified_format_evidence")
+        self.assertEqual(refreshed["failedStage"], "format_verification")
+        self.assertTrue(refreshed["retryable"])
+        self.assertEqual(refreshed["sourceStatus"]["youtubeData"], "complete")
+        self.assertEqual(refreshed["sourceStatus"]["formatVerification"], "failed")
+        self.assertEqual(refreshed["sourceStatus"]["aiLabels"], "disabled_basic_mode")
+        self.assertEqual(refreshed["quotaReserved"], 0)
+
+    def test_pipeline_finalize_persists_result_json_and_completes(self):
+        scan = self._create_scan(seeds=["travel"])
+        verified_videos = [{"video_id": "source-video"}]
+        with patch.object(
+            niche.youtube_comments, "access_token_for_channel", return_value="token"
+        ), patch.object(
+            niche,
+            "_discover_sources",
+            return_value=([{"id": "source-video"}], {"source-video": {"query:travel"}}, []),
+        ), patch.object(
+            niche,
+            "_collect_verified_videos",
+            return_value=(verified_videos, [], {"formatVerification": "complete"}),
+        ), patch.object(niche, "_persist_collection") as persist_collection, patch.object(
+            niche, "_analyze", return_value=[]
+        ):
+            niche._run_pipeline(scan["id"])
+
+        persist_collection.assert_called_once()
+        refreshed = niche.get_scan(scan["id"], include_opportunities=False)
+        self.assertEqual(refreshed["status"], "completed")
+        self.assertEqual(refreshed["stage"], "completed")
+        self.assertEqual(refreshed["completionKind"], "complete")
+        self.assertEqual(refreshed["quotaReserved"], 0)
+        job = db.get_system_job(scan["jobId"])
+        self.assertEqual(job["status"], "completed")
+        self.assertEqual(
+            job["result"],
+            {
+                "scan_id": scan["id"],
+                "opportunity_count": 0,
+                "completion_kind": "complete",
+            },
+        )
 
     def test_retry_rollback_keeps_terminal_state_user_data_and_warnings(self):
         scan = self._create_scan()
@@ -609,6 +1001,45 @@ class TestNicheV2Persistence(unittest.TestCase):
         with niche._active_lock:
             niche._active_scans.discard(scan["id"])
 
+    def test_failed_non_retryable_scan_cannot_be_resumed(self):
+        scan = self._create_scan()
+        niche._release_quota(scan["id"])
+        niche._update_scan(
+            scan["id"], status="failed", stage="failed", failed_stage="preflight",
+            failure_code="proxy_isolation_failed", failure_retryable=0,
+        )
+        with self.assertRaises(niche.NicheV2Error) as raised:
+            niche.resume_scan(scan["id"])
+        self.assertEqual(raised.exception.code, "scan_not_retryable")
+        self.assertEqual(raised.exception.stage, "preflight")
+        refreshed = niche.get_scan(scan["id"], include_opportunities=False)
+        self.assertEqual(refreshed["status"], "failed")
+        self.assertEqual(refreshed["quotaReserved"], 0)
+        history = next(item for item in niche.list_scans() if item["id"] == scan["id"])
+        self.assertFalse(history["retryable"])
+
+    def test_approved_scan_cannot_retry_after_approval_is_disabled(self):
+        scan = self._create_scan()
+        niche._release_quota(scan["id"])
+        with sqlite3.connect(self.db_path) as conn:
+            conn.execute(
+                """
+                UPDATE niche_v2_scans
+                SET analytics_mode = 'approved', status = 'failed', stage = 'failed',
+                    failed_stage = 'format_verification', failure_retryable = 1
+                WHERE id = ?
+                """,
+                (scan["id"],),
+            )
+        with patch.object(niche, "capabilities") as preflight:
+            with self.assertRaises(niche.NicheV2Error) as raised:
+                niche.resume_scan(scan["id"])
+        self.assertEqual(raised.exception.code, "approval_disabled")
+        self.assertEqual(raised.exception.stage, "preflight")
+        preflight.assert_not_called()
+        refreshed = niche.get_scan(scan["id"], include_opportunities=False)
+        self.assertEqual(refreshed["quotaReserved"], 0)
+
     def test_basic_scan_remains_masked_after_global_approval_is_enabled(self):
         scan = self._create_scan()
         now = db.utc_now()
@@ -664,11 +1095,19 @@ class TestNicheV2Persistence(unittest.TestCase):
                 "regionCode": "VN",
                 "languageCode": "vi",
                 "marketTimezone": "Asia/Ho_Chi_Minh",
-                "formats": ["long", "shorts"],
+                "formats": ["long"],
             }
         )
         self.assertEqual(payload.channel_id, self.channel_id)
         self.assertEqual(payload.new_channel_max_age_days, 365)
+        with self.assertRaises(ValidationError):
+            main.NicheV2ScanCreate.model_validate(
+                {"channelId": 1, "mode": "discover", "formats": ["long", "shorts"]}
+            )
+        with self.assertRaises(ValidationError):
+            main.NicheV2ScanCreate.model_validate(
+                {"channelId": 1, "mode": "discover", "formats": []}
+            )
         with self.assertRaises(ValidationError):
             main.NicheV2ScanCreate.model_validate(
                 {"channelId": 1, "mode": "seed", "seeds": [str(i) for i in range(6)], "formats": ["long"]}

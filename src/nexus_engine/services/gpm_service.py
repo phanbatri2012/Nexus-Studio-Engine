@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any, AsyncGenerator
 
 from nexus_engine.paths import DATA_DIR
+from nexus_engine.services.proxy_utils import parse_proxy_url
 
 logger = logging.getLogger(__name__)
 
@@ -630,6 +631,24 @@ def get_gpm_profile_detail(profile_id: str, api_url: str | None = None) -> dict[
 get_gpm_profile = get_gpm_profile_detail
 
 
+def _ensure_profile_proxy_ready(
+    profile_id: str,
+    api_url: str | None = None,
+) -> dict[str, Any] | None:
+    """Validate the proxy configured directly on the live GPM profile."""
+    profile_detail = get_gpm_profile_detail(profile_id, api_url=api_url)
+    raw_profile_proxy = str(
+        profile_detail.get("raw_proxy") or profile_detail.get("proxy") or ""
+    ).strip()
+    proxy_url = parse_proxy_url(raw_profile_proxy)
+    if not proxy_url:
+        raise GpmProfileLaunchError(
+            f"GPM Profile {str(profile_id).strip()} chưa có proxy hợp lệ; "
+            "profile chưa được mở. Hãy cấu hình proxy trực tiếp trong GPM-Login."
+        )
+    return {"profile_id": str(profile_id).strip(), "proxy_url": proxy_url}
+
+
 def kill_gpm_profile_processes(profile_id: str, api_url: str | None = None) -> int:
     """Force terminate all browser processes belonging to a GPM profile and remove stale locks."""
     clean_id = str(profile_id).strip()
@@ -720,6 +739,9 @@ def start_gpm_profile(
 
     if manual:
         _tool_automated_profiles.discard(clean_id)
+
+    if not skip_proxy_check:
+        _ensure_profile_proxy_ready(clean_id, api_url=api_url)
 
     # Reuse an existing profile process. Operational code must never stop or
     # restart a browser in order to obtain a new CDP endpoint.

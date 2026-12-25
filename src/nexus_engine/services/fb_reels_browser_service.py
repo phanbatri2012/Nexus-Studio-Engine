@@ -1293,6 +1293,7 @@ async def read_meta_calendar_occupancy_via_gpm(
         clean_profile_id,
         target_url=calendar_url,
         timeout_seconds=60.0,
+        skip_proxy_check=True,
     ) as (context, _browser, _profile_meta):
         page = await context.new_page()
         try:
@@ -1316,12 +1317,14 @@ async def read_meta_calendar_occupancy_via_gpm(
                 '[role="button"]:has-text("Hôm nay"), button:has-text("Hôm nay"), '
                 '[role="button"]:has-text("Today"), button:has-text("Today")'
             ).first
-            if not await today_button.is_visible():
+            try:
+                await today_button.wait_for(state="visible", timeout=30000)
+            except Exception as exc:
                 raise FbBrowserAutomationError(
                     "Meta Content Calendar chưa tải xong hoặc phiên đăng nhập đã hết hạn",
                     phase="CP3_CDP_READY",
                     can_resume=True,
-                )
+                ) from exc
             await today_button.click()
             await asyncio.sleep(hb.sample_human_delay(0.7, 1.4))
 
@@ -1331,14 +1334,19 @@ async def read_meta_calendar_occupancy_via_gpm(
                     next_button = page.locator(
                         '[aria-label="Right"], [aria-label="Next"], '
                         '[aria-label*="tiếp"], [role="button"]:has-text("Right"), '
-                        'button:has-text("Right")'
+                        '[role="button"]:has-text("Next"), '
+                        '[role="button"]:has-text("Tiếp"), '
+                        'button:has-text("Right"), button:has-text("Next"), '
+                        'button:has-text("Tiếp")'
                     ).first
-                    if not await next_button.is_visible():
+                    try:
+                        await next_button.wait_for(state="visible", timeout=15000)
+                    except Exception as exc:
                         raise FbBrowserAutomationError(
                             "Không chuyển được sang tuần tiếp theo trên Meta Calendar",
                             phase="CP3_CDP_READY",
                             can_resume=True,
-                        )
+                        ) from exc
                     await next_button.click()
                     await asyncio.sleep(hb.sample_human_delay(0.8, 1.6))
                 cards = await _read_visible_calendar_cards(page)
@@ -1594,7 +1602,10 @@ async def schedule_reel_via_gpm(
             logger.debug("Không thể chụp màn hình lỗi: %s", ss_err)
             return ""
 
-    async with channel_browser_session(clean_profile_id) as (context, _browser, _profile_meta):
+    async with channel_browser_session(
+        clean_profile_id,
+        skip_proxy_check=True,
+    ) as (context, _browser, _profile_meta):
         # 1. Look for existing open tab with Reels Composer
         page = None
         for p in list(context.pages):

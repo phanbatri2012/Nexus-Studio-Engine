@@ -177,6 +177,11 @@ def _get_proxy_for_gpm_profile(gpm_profile_id: str) -> str | None:
         return None
 
 
+def _resolve_optional_proxy_for_gpm_profile(gpm_profile_id: str) -> str | None:
+    """Resolve GPM proxy URL if configured; return None to allow direct local IP for Fanpage."""
+    return _get_proxy_for_gpm_profile(gpm_profile_id)
+
+
 def _require_proxy_for_gpm_profile(
     gpm_profile_id: str,
     *,
@@ -201,15 +206,12 @@ def validate_fb_network_isolation(
     settings: dict[str, Any],
     *,
     require_source: bool = True,
-) -> dict[str, str]:
-    """Preflight source and target isolation without contacting YouTube or Meta."""
+) -> dict[str, str | None]:
+    """Preflight source and target network settings without contacting YouTube or Meta."""
     source_profile_id = str(settings.get("source_gpm_profile_id") or "").strip()
     target_profile_id = str(settings.get("target_gpm_profile_id") or "").strip()
-    target_proxy = _require_proxy_for_gpm_profile(
-        target_profile_id,
-        purpose=f"Fanpage {item.get('target_page_id') or ''}".strip(),
-    )
-    result = {"target_proxy": target_proxy}
+    target_proxy = _resolve_optional_proxy_for_gpm_profile(target_profile_id)
+    result: dict[str, str | None] = {"target_proxy": target_proxy}
     if require_source:
         result["source_proxy"] = _require_proxy_for_gpm_profile(
             source_profile_id,
@@ -866,9 +868,7 @@ def resolve_content_tag_ids(
                 "Authorization": f"Bearer {clean_token}",
             },
         )
-        proxy_url = _require_proxy_for_gpm_profile(
-            target_gpm_profile_id, purpose="xác minh content tags Facebook"
-        )
+        proxy_url = _resolve_optional_proxy_for_gpm_profile(target_gpm_profile_id)
         opener = _build_urllib_opener(proxy_url)
         try:
             with opener.open(request, timeout=15) as response:
@@ -1160,9 +1160,7 @@ def test_fb_connection(page_id: str, access_token: str, gpm_profile_id: str = ""
     if not clean_page_id or not clean_token:
         raise ValueError("Page ID và Access Token không được để trống")
 
-    proxy_url = _require_proxy_for_gpm_profile(
-        gpm_profile_id, purpose="kiểm tra kết nối Fanpage"
-    )
+    proxy_url = _resolve_optional_proxy_for_gpm_profile(gpm_profile_id)
     url = f"{GRAPH_API_BASE}/{clean_page_id}?fields=id,name,category,link,picture"
 
     req = urllib.request.Request(
@@ -1187,7 +1185,7 @@ def test_fb_connection(page_id: str, access_token: str, gpm_profile_id: str = ""
                 "category": data.get("category"),
                 "link": data.get("link"),
                 "picture": data.get("picture", {}).get("data", {}).get("url"),
-                "proxy_used": proxy_utils.proxy_display_value(proxy_url),
+                "proxy_used": proxy_utils.proxy_display_value(proxy_url) or "Direct (IP Local)",
             }
     except urllib.error.HTTPError as err:
         err_msg = err.read().decode("utf-8", errors="ignore")
@@ -1232,9 +1230,7 @@ def upload_large_video_resumable(
         raise FileNotFoundError(f"File video không tồn tại: {video_path}")
 
     file_size = video_path.stat().st_size
-    proxy_url = _require_proxy_for_gpm_profile(
-        target_gpm_profile_id, purpose="upload video Facebook resumable"
-    )
+    proxy_url = _resolve_optional_proxy_for_gpm_profile(target_gpm_profile_id)
     opener = _build_urllib_opener(proxy_url)
 
     logger.info(
@@ -1587,9 +1583,7 @@ def upload_video_to_facebook(
             state_callback=state_callback,
         )
 
-    proxy_url = _require_proxy_for_gpm_profile(
-        target_gpm_profile_id, purpose="upload video Facebook"
-    )
+    proxy_url = _resolve_optional_proxy_for_gpm_profile(target_gpm_profile_id)
     if state_callback:
         state_callback({"upload_phase": "uploading"})
     logger.info(
@@ -1917,9 +1911,7 @@ def get_facebook_video_metadata(
             "Authorization": f"Bearer {clean_token}",
         },
     )
-    proxy_url = _require_proxy_for_gpm_profile(
-        target_gpm_profile_id, purpose="đọc trạng thái video Facebook"
-    )
+    proxy_url = _resolve_optional_proxy_for_gpm_profile(target_gpm_profile_id)
     opener = _build_urllib_opener(proxy_url)
     try:
         with opener.open(request, timeout=30) as response:
@@ -2455,9 +2447,8 @@ def reconcile_fb_queue_item(item_id: int, *, dry_run: bool = False) -> dict[str,
         )
     ):
         try:
-            proxy_url = _require_proxy_for_gpm_profile(
-                str(settings.get("target_gpm_profile_id") or ""),
-                purpose="hoàn tất upload video Facebook",
+            proxy_url = _resolve_optional_proxy_for_gpm_profile(
+                str(settings.get("target_gpm_profile_id") or "")
             )
             opener = _build_urllib_opener(proxy_url)
             finish_url = f"{GRAPH_VIDEO_API_BASE}/{target_page_id}/videos"
@@ -2596,9 +2587,7 @@ def _fetch_meta_page_posts_index(target_page_id: str, access_token: str, target_
     """Fetch recent published feed posts and videos from Meta to construct a title match index."""
     if not target_page_id or not access_token:
         return []
-    proxy_url = _require_proxy_for_gpm_profile(
-        target_gpm_profile_id, purpose="đối soát bài đăng Facebook"
-    )
+    proxy_url = _resolve_optional_proxy_for_gpm_profile(target_gpm_profile_id)
     opener = _build_urllib_opener(proxy_url)
     meta_posts: list[dict[str, Any]] = []
 
@@ -2930,9 +2919,7 @@ def update_facebook_video_metadata(
     if not clean_video_id or not clean_token:
         raise ValueError("Video ID hoặc Access Token Facebook không hợp lệ")
 
-    proxy_url = _require_proxy_for_gpm_profile(
-        target_gpm_profile_id, purpose="cập nhật video Facebook"
-    )
+    proxy_url = _resolve_optional_proxy_for_gpm_profile(target_gpm_profile_id)
     opener = _build_urllib_opener(proxy_url)
     before = get_facebook_video_metadata(
         clean_video_id,
@@ -3042,9 +3029,7 @@ def delete_facebook_video(
         headers={"User-Agent": "NexusStudio/1.0"},
         method="DELETE",
     )
-    proxy_url = _require_proxy_for_gpm_profile(
-        target_gpm_profile_id, purpose="xóa video Facebook"
-    )
+    proxy_url = _resolve_optional_proxy_for_gpm_profile(target_gpm_profile_id)
     opener = _build_urllib_opener(proxy_url)
     try:
         with opener.open(request, timeout=30) as response:
@@ -3216,9 +3201,7 @@ def publish_existing_meta_video_now(item_id: int) -> dict[str, Any]:
         method="POST",
     )
     opener = _build_urllib_opener(
-        _require_proxy_for_gpm_profile(
-            target_profile_id, purpose="phát hành video Facebook đã lên lịch"
-        )
+        _resolve_optional_proxy_for_gpm_profile(target_profile_id)
     )
     try:
         with opener.open(request, timeout=60) as response:
@@ -3600,10 +3583,6 @@ def sync_meta_calendar_preflight(
         raise ValueError("Thiếu Fanpage ID để đồng bộ lịch thực tế từ Meta")
     if not profile_id:
         raise ValueError("Fanpage chưa được gán GPM Profile để đồng bộ Meta Calendar")
-    _require_proxy_for_gpm_profile(
-        profile_id,
-        purpose="đồng bộ Meta Content Calendar qua trình duyệt",
-    )
 
     coroutine = fb_reels_browser_service.read_meta_calendar_occupancy_via_gpm(
         profile_id=profile_id,
