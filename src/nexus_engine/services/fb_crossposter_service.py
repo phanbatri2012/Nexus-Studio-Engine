@@ -46,6 +46,7 @@ from nexus_engine.services import (
     gpm_service,
     proxy_utils,
     security_logging,
+    youtube_studio_downloader,
 )
 
 logger = logging.getLogger(__name__)
@@ -75,6 +76,12 @@ FB_BROWSER_CDP_CHECKPOINT = "CP3_CDP_READY"
 FB_BROWSER_CDP_ATTENTION = "fb_browser_cdp"
 FB_BROWSER_REVIEW_ATTENTION = "fb_browser_review"
 FB_PROXY_ATTENTION = "fb_proxy_config"
+SOURCE_DOWNLOAD_YOUTUBE_PUBLIC = "youtube_public"
+SOURCE_DOWNLOAD_YOUTUBE_STUDIO = "youtube_studio"
+SOURCE_DOWNLOAD_MODES = {
+    SOURCE_DOWNLOAD_YOUTUBE_PUBLIC,
+    SOURCE_DOWNLOAD_YOUTUBE_STUDIO,
+}
 
 
 class FacebookCrosspostError(RuntimeError):
@@ -94,6 +101,16 @@ class FBProxyRequiredError(proxy_utils.ProxyConfigurationError, FacebookCrosspos
 
     def __init__(self, message: str, *, error_id: str = "") -> None:
         FacebookCrosspostError.__init__(self, message, error_id=error_id)
+
+
+def normalize_source_download_mode(value: Any) -> str:
+    """Validate the fixed source mode used by one campaign or batch."""
+    mode = str(value or SOURCE_DOWNLOAD_YOUTUBE_PUBLIC).strip().lower()
+    if mode not in SOURCE_DOWNLOAD_MODES:
+        raise ValueError(
+            "Nguồn tải video không hợp lệ; chỉ hỗ trợ youtube_public hoặc youtube_studio."
+        )
+    return mode
 
 # Concurrency guards for sync
 _sync_lock = threading.Lock()
@@ -218,6 +235,89 @@ def validate_fb_network_isolation(
             purpose=f"nguồn YouTube {item.get('youtube_id') or ''}".strip(),
         )
     return result
+
+
+def validate_schedule_ahead_source_network(
+    settings: dict[str, Any],
+    *,
+    source_download_mode: str | None = None,
+) -> str:
+    """Fail before Meta preflight when the selected source cannot run safely."""
+    source_profile_id = str(settings.get("source_gpm_profile_id") or "").strip()
+    source_label = str(
+        settings.get("source_channel_title")
+        or settings.get("source_channel_id")
+        or "chiến dịch"
+    ).strip()
+    proxy_url = _require_proxy_for_gpm_profile(
+        source_profile_id,
+        purpose=f"nguồn YouTube {source_label}",
+    )
+    mode = normalize_source_download_mode(
+        source_download_mode or settings.get("source_download_mode")
+    )
+    if mode == SOURCE_DOWNLOAD_YOUTUBE_STUDIO:
+        channel_id = youtube_studio_downloader.extract_canonical_channel_id(
+            str(settings.get("source_channel_id") or "")
+        )
+        if not channel_id:
+            raise youtube_studio_downloader.StudioIdentityMismatch(
+                "Chế độ YouTube Studio yêu cầu chọn kênh có Channel ID chuẩn UC... từ Channel Hub."
+            )
+        youtube_studio_downloader.verify_studio_source_sync(
+            source_profile_id,
+            channel_id,
+        )
+    return proxy_url
+
+
+def download_youtube_source_with_proxy(
+    youtube_url: str,
+    ydl_options: dict[str, Any],
+) -> dict[str, Any]:
+    """Download through one required proxy with bounded YouTube client fallback."""
+    proxy_url = str(ydl_options.get("proxy") or "").strip()
+    if not proxy_url:
+        raise FBProxyRequiredError(
+            "Tải video YouTube cần proxy riêng; kết nối trực tiếp đã bị chặn."
+        )
+    client_strategies: tuple[tuple[str, ...], ...] = (
+        ("android_creator", "tv_embedded"),
+        ("web_safari", "mweb"),
+        (),
+    )
+    last_error: Exception | None = None
+    for attempt, player_clients in enumerate(client_strategies, start=1):
+        attempt_options = dict(ydl_options)
+        if player_clients:
+            attempt_options["extractor_args"] = {
+                "youtube": {
+                    "player_client": list(player_clients),
+                    "lang": ["vi"],
+                },
+            }
+        else:
+            attempt_options.pop("extractor_args", None)
+        try:
+            with YoutubeDL(attempt_options) as downloader:
+                return downloader.extract_info(youtube_url, download=True) or {}
+        except Exception as exc:
+            last_error = exc
+            safe_error = security_logging.redact_sensitive(exc)
+            is_forbidden = any(
+                marker in safe_error.lower()
+                for marker in ("http error 403", "403: forbidden", "403 forbidden")
+            )
+            if not is_forbidden or attempt >= len(client_strategies):
+                raise
+            logger.warning(
+                "YouTube trả về 403 ở chiến lược client %d/%d; thử client kế tiếp qua cùng proxy.",
+                attempt,
+                len(client_strategies),
+            )
+    if last_error:
+        raise last_error
+    raise RuntimeError("Không thể khởi tạo chiến lược tải YouTube")
 
 
 def fb_browser_checkpoint_is_safe_to_resume(item: dict | None) -> bool:
@@ -2261,6 +2361,57 @@ def _update_fb_queue_item_if_changed(
     return db.update_fb_crossposter_queue_item(item_id, fields)
 
 
+def _matching_calendar_slot_for_item(
+    item: dict[str, Any],
+    target_page_id: str,
+) -> dict[str, Any] | None:
+    """Return verified Calendar evidence only for one exact submitted item slot."""
+    if str(item.get("checkpoint_phase") or "") != "CP8_SUBMITTED":
+        return None
+    scheduled_time = int(item.get("scheduled_publish_time") or 0)
+    if scheduled_time <= 0:
+        return None
+    item_title = str(item.get("fb_title") or item.get("original_title") or "").strip()
+    if not item_title:
+        return None
+    slots = db.get_fb_meta_calendar_occupancy(
+        target_page_id,
+        earliest_ts=scheduled_time,
+        latest_ts=scheduled_time,
+    )
+    for slot in slots:
+        slot_title = str(slot.get("title") or "").strip()
+        if slot_title and _title_matches_meta_post(item_title, slot_title):
+            return slot
+    return None
+
+
+def _calendar_verified_queue_fields(item: dict[str, Any]) -> dict[str, Any]:
+    scheduled_time = int(item.get("scheduled_publish_time") or 0)
+    return {
+        "status": "meta_scheduled",
+        "can_resume": 0,
+        "meta_published": 0,
+        "meta_video_status": "ready",
+        "meta_scheduled_publish_time": scheduled_time,
+        "meta_state": "meta_scheduled",
+        "meta_state_since": str(item.get("meta_state_since") or db.utc_now()),
+        "meta_verified_at": db.utc_now(),
+        "error_message": "",
+        "meta_error_message": "",
+    }
+
+
+def _item_has_verified_schedule(item: dict[str, Any]) -> bool:
+    if str(item.get("status") or "") != "meta_scheduled":
+        return False
+    if not str(item.get("meta_verified_at") or "").strip():
+        return False
+    scheduled_time = int(item.get("scheduled_publish_time") or 0)
+    actual_time = int(item.get("meta_scheduled_publish_time") or 0)
+    return bool(scheduled_time and actual_time and abs(actual_time - scheduled_time) <= 60)
+
+
 def reconcile_fb_queue_item(item_id: int, *, dry_run: bool = False) -> dict[str, Any]:
     """Refresh one queue item from Meta and persist the verified remote state."""
     item = db.get_fb_crossposter_queue_item(item_id)
@@ -2276,7 +2427,26 @@ def reconcile_fb_queue_item(item_id: int, *, dry_run: bool = False) -> dict[str,
     requested_schedule = int(item.get("scheduled_publish_time") or 0) or None
     now_ts = int(time.time())
 
+    if _item_has_verified_schedule(item):
+        return {
+            "item_id": item_id,
+            "fb_post_id": video_id,
+            "status": "meta_scheduled",
+            "message": "Lịch Meta đã được xác minh trước đó",
+        }
+
     if not video_id:
+        calendar_slot = _matching_calendar_slot_for_item(item, target_page_id)
+        if calendar_slot:
+            fields = _calendar_verified_queue_fields(item)
+            _update_fb_queue_item_if_changed(item, item_id, fields, dry_run=dry_run)
+            return {
+                "item_id": item_id,
+                "fb_post_id": "",
+                "status": "meta_scheduled",
+                "message": "Đã xác nhận lịch bằng Meta Content Calendar",
+            }
+
         # Check if browser submitted (CP8_SUBMITTED) or marked meta_scheduled/verifying
         item_title = str(item.get("fb_title") or item.get("original_title") or "").strip()
         matched_meta = None
@@ -2685,6 +2855,36 @@ def reconcile_fb_queue(
         video_id = str(item.get("upload_video_id") or item.get("fb_post_id") or "").strip()
         now_ts = int(time.time())
         sched_ts = int(item.get("scheduled_publish_time") or 0)
+
+        if _item_has_verified_schedule(item):
+            counts["meta_scheduled"] += 1
+            counts["checked"] += 1
+            items_report.append({
+                "item_id": item_id,
+                "fb_post_id": str(item.get("fb_post_id") or ""),
+                "status": "meta_scheduled",
+                "message": "Lịch Meta đã được xác minh trước đó",
+            })
+            continue
+
+        calendar_slot = _matching_calendar_slot_for_item(item, pid)
+        if calendar_slot:
+            update_fields = _calendar_verified_queue_fields(item)
+            _update_fb_queue_item_if_changed(
+                item,
+                item_id,
+                update_fields,
+                dry_run=dry_run,
+            )
+            counts["meta_scheduled"] += 1
+            counts["checked"] += 1
+            items_report.append({
+                "item_id": item_id,
+                "fb_post_id": str(item.get("fb_post_id") or ""),
+                "status": "meta_scheduled",
+                "message": "Đã xác nhận lịch bằng Meta Content Calendar",
+            })
+            continue
 
         # Look up item in cached meta_index by video_id, post_id, or title
         if pid not in page_meta_cache:
@@ -3610,6 +3810,10 @@ def sync_meta_calendar_preflight(
         slots,
         source=str(snapshot.get("source") or "meta_calendar"),
     )
+    reconciled_count = reconcile_submitted_fb_items_from_calendar(
+        queue_page_id,
+        slots,
+    )
     recalculated_count = 0
     if recalculate_schedule:
         recalculated_count = db.recalculate_fb_queue_schedule(
@@ -3624,9 +3828,57 @@ def sync_meta_calendar_preflight(
     return {
         **snapshot,
         "saved_count": saved_count,
+        "reconciled_count": reconciled_count,
         "recalculated_count": recalculated_count,
         "target_page_id": queue_page_id,
     }
+
+
+def reconcile_submitted_fb_items_from_calendar(
+    target_page_id: str,
+    slots: list[dict[str, Any]],
+) -> int:
+    """Confirm submitted browser items only from matching verified Calendar cards."""
+    slot_by_time: dict[int, dict[str, Any]] = {}
+    for slot in slots:
+        if not isinstance(slot, dict):
+            continue
+        try:
+            scheduled_time = int(slot.get("scheduled_publish_time") or 0)
+        except (TypeError, ValueError):
+            continue
+        if scheduled_time > 0:
+            slot_by_time[scheduled_time] = slot
+    if not slot_by_time:
+        return 0
+    reconciled_count = 0
+    for item in db.get_fb_items_for_meta_reconciliation(target_page_id, limit=500):
+        if str(item.get("checkpoint_phase") or "") != "CP8_SUBMITTED":
+            continue
+        if str(item.get("status") or "") not in {"verifying", "processing"}:
+            continue
+        scheduled_time = int(item.get("scheduled_publish_time") or 0)
+        slot = slot_by_time.get(scheduled_time)
+        if not slot:
+            continue
+        item_title = str(item.get("fb_title") or item.get("original_title") or "").strip()
+        slot_title = str(slot.get("title") or "").strip()
+        if not item_title or not slot_title or not _title_matches_meta_post(item_title, slot_title):
+            continue
+        db.update_fb_crossposter_queue_item(item["id"], {
+            "status": "meta_scheduled",
+            "can_resume": 0,
+            "meta_published": 0,
+            "meta_video_status": "ready",
+            "meta_scheduled_publish_time": scheduled_time,
+            "meta_state": "meta_scheduled",
+            "meta_state_since": str(item.get("meta_state_since") or db.utc_now()),
+            "meta_verified_at": db.utc_now(),
+            "error_message": "",
+            "meta_error_message": "",
+        })
+        reconciled_count += 1
+    return reconciled_count
 
 
 def process_queue_item_jit(
@@ -3637,6 +3889,7 @@ def process_queue_item_jit(
     publish_now: bool = False,
     cancel_check: Callable[[], bool] | None = None,
     calendar_preflight_done: bool = False,
+    source_download_mode_override: str | None = None,
 ) -> dict[str, Any]:
     """Execute Just-in-Time download, metadata prep, Facebook upload, and cleanup for one queue item."""
     item = db.get_fb_crossposter_queue_item(item_id)
@@ -3668,6 +3921,9 @@ def process_queue_item_jit(
     youtube_url = item["youtube_url"]
     v_title = item.get("fb_title") or item.get("original_title", f"Video {youtube_id}")
     source_gpm_profile_id = settings.get("source_gpm_profile_id", "")
+    source_download_mode = normalize_source_download_mode(
+        source_download_mode_override or settings.get("source_download_mode")
+    )
     target_gpm_profile_id = settings.get("target_gpm_profile_id", "")
     default_tags = settings.get("default_tags", [])
     publication_timezone = str(
@@ -3745,6 +4001,7 @@ def process_queue_item_jit(
                     "youtube_id": youtube_id,
                     "target_page_id": target_page_id,
                     "page_name": page_name,
+                    "source_download_mode": source_download_mode,
                 },
             )
             created_own_job = db.claim_fb_crosspost_item_for_job(
@@ -3830,37 +4087,45 @@ def process_queue_item_jit(
         proxy_url = _require_proxy_for_gpm_profile(
             source_gpm_profile_id, purpose="tải video YouTube JIT"
         )
-        logger.info("JIT Downloading video %s (#%d) (Proxy: %s)", youtube_id, item_id, proxy_utils.proxy_display_value(proxy_url))
+        logger.info(
+            "JIT Downloading video %s (#%d) via %s (Proxy: %s)",
+            youtube_id,
+            item_id,
+            source_download_mode,
+            proxy_utils.proxy_display_value(proxy_url),
+        )
 
         try:
-            ydl_opts: dict[str, Any] = {
-                "format": "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best",
-                "ffmpeg_location": ensure_ffmpeg_directory(),
-                "outtmpl": str(TEMP_DOWNLOAD_DIR / f"{youtube_id}_{item_id}.%(ext)s"),
-                "merge_output_format": "mp4",
-                "quiet": True,
-                "no_warnings": True,
-                "http_headers": {
-                    "Accept-Language": "vi-VN,vi;q=0.9,en-US;q=0.8,en;q=0.7",
-                },
-                "extractor_args": {
-                    "youtube": {
-                        "player_client": ["android_creator", "tv_embedded"],
-                        "lang": ["vi"],
+            if source_download_mode == SOURCE_DOWNLOAD_YOUTUBE_STUDIO:
+                source_channel_id = youtube_studio_downloader.extract_canonical_channel_id(
+                    str(settings.get("source_channel_id") or "")
+                )
+                youtube_studio_downloader.download_video_from_studio_sync(
+                    profile_id=source_gpm_profile_id,
+                    expected_channel_id=source_channel_id,
+                    youtube_id=youtube_id,
+                    destination=video_file,
+                )
+                source_info = {
+                    "title": item.get("original_title") or "",
+                    "description": item.get("original_description") or "",
+                    "tags": item.get("original_tags") or [],
+                    "thumbnail": item.get("thumbnail_url") or "",
+                }
+            else:
+                ydl_opts: dict[str, Any] = {
+                    "format": "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best",
+                    "ffmpeg_location": ensure_ffmpeg_directory(),
+                    "outtmpl": str(TEMP_DOWNLOAD_DIR / f"{youtube_id}_{item_id}.%(ext)s"),
+                    "merge_output_format": "mp4",
+                    "quiet": True,
+                    "no_warnings": True,
+                    "http_headers": {
+                        "Accept-Language": "vi-VN,vi;q=0.9,en-US;q=0.8,en;q=0.7",
                     },
-                },
-            }
-            for candidate_cookie in [
-                DATA_DIR / "youtube_cookies.txt",
-                DATA_DIR / "cookies.txt",
-            ]:
-                if candidate_cookie.is_file():
-                    ydl_opts["cookiefile"] = str(candidate_cookie)
-                    break
-            ydl_opts["proxy"] = proxy_url
-
-            with YoutubeDL(ydl_opts) as ydl:
-                source_info = ydl.extract_info(youtube_url, download=True) or {}
+                    "proxy": proxy_url,
+                }
+                source_info = download_youtube_source_with_proxy(youtube_url, ydl_opts)
 
             if not video_file.is_file():
                 candidates = list(TEMP_DOWNLOAD_DIR.glob(f"{youtube_id}_{item_id}.*"))
@@ -3941,6 +4206,11 @@ def process_queue_item_jit(
                         f.unlink()
                     except Exception:
                         pass
+            if isinstance(
+                dl_err,
+                youtube_studio_downloader.YouTubeStudioDownloadError,
+            ):
+                raise
             raise RuntimeError(safe_error) from dl_err
 
         upload_video_file = video_file
@@ -4326,6 +4596,11 @@ def process_queue_item_jit(
                 )
             except Exception:
                 pass
+        if isinstance(
+            exc,
+            youtube_studio_downloader.YouTubeStudioDownloadError,
+        ):
+            raise
         raise RuntimeError(safe_error) from exc
     finally:
         # Step 4: Cleanup temp files ONLY if successfully published/scheduled
@@ -4337,7 +4612,12 @@ def process_queue_item_jit(
                 curr_status in {"checkpoint_paused", "retryable"}
                 or int(curr.get("can_resume") or 0) == 1
             )
-            if not is_paused_or_resumable:
+            if (
+                source_download_mode == SOURCE_DOWNLOAD_YOUTUBE_STUDIO
+                or not is_paused_or_resumable
+            ):
+                partial_file = video_file.with_suffix(video_file.suffix + ".partial")
+                partial_file.unlink(missing_ok=True)
                 if video_file.exists():
                     try:
                         video_file.unlink()
@@ -4464,6 +4744,7 @@ def _run_schedule_ahead_worker(
     target_page_id: str,
     days_ahead: int,
     sys_job_id: str = "",
+    source_download_mode: str = SOURCE_DOWNLOAD_YOUTUBE_PUBLIC,
 ):
     """Background worker thread executing the pre-scheduling batch."""
     if not sys_job_id:
@@ -4490,7 +4771,9 @@ def _run_schedule_ahead_worker(
         completed_count = 0
         last_error = ""
         consecutive_bot_check_errors = 0
+        consecutive_studio_system_errors = 0
         consecutive_successful_downloads = 0
+        fatal_configuration_error = False
 
         for idx, item in enumerate(items):
             # Check cancel request (from RAM or system_jobs)
@@ -4533,6 +4816,7 @@ def _run_schedule_ahead_worker(
                 pass
 
             # JIT process single video
+            item_succeeded = False
             try:
                 with _schedule_ahead_lock:
                     _schedule_ahead_tasks[task_id]["phase"] = "uploading"
@@ -4560,6 +4844,7 @@ def _run_schedule_ahead_worker(
                         parent_task_id=task_id,
                         cancel_check=is_cancel_requested,
                         calendar_preflight_done=True,
+                        source_download_mode_override=source_download_mode,
                     )
                 finally:
                     db.release_fb_crosspost_claim(int(item["id"]), sys_job_id)
@@ -4569,28 +4854,69 @@ def _run_schedule_ahead_worker(
                     )
                 completed_count += 1
                 consecutive_bot_check_errors = 0
+                consecutive_studio_system_errors = 0
                 consecutive_successful_downloads += 1
+                item_succeeded = True
             except Exception as v_err:
-                last_error = str(v_err)
-                logger.error("Schedule ahead failed for item #%d: %s", item["id"], v_err)
+                last_error = security_logging.redact_sensitive(v_err)
+                consecutive_successful_downloads = 0
+                logger.error("Schedule ahead failed for item #%d: %s", item["id"], last_error)
                 with _schedule_ahead_lock:
                     _schedule_ahead_tasks[task_id]["error"] = last_error
 
-                # Check for YouTube bot detection / hourly rate limit
+                if isinstance(v_err, FBProxyRequiredError):
+                    fatal_configuration_error = True
+                    logger.error(
+                        "CIRCUIT BREAKER KÍCH HOẠT: cấu hình proxy nguồn không hợp lệ. "
+                        "Dừng batch sau item #%d để không lặp lại cùng một lỗi.",
+                        item["id"],
+                    )
+
+                if isinstance(
+                    v_err,
+                    youtube_studio_downloader.YouTubeStudioDownloadError,
+                ):
+                    if v_err.fatal_batch:
+                        fatal_configuration_error = True
+                        logger.error(
+                            "CIRCUIT BREAKER STUDIO: lỗi cấu hình/danh tính/CDP tại item #%d; dừng batch.",
+                            item["id"],
+                        )
+                    elif v_err.systemic:
+                        consecutive_studio_system_errors += 1
+                        logger.warning(
+                            "Lỗi hệ thống YouTube Studio liên tiếp (%d/2): %s",
+                            consecutive_studio_system_errors,
+                            last_error,
+                        )
+                        if consecutive_studio_system_errors >= 2:
+                            fatal_configuration_error = True
+                    else:
+                        consecutive_studio_system_errors = 0
+
+                # BotGuard is distinct from HTTP 429. Neither condition changes source mode.
                 is_yt_rate_limit = any(
+                    token in last_error.lower()
+                    for token in [
+                        "http error 429",
+                        "too many requests",
+                    ]
+                )
+                is_yt_bot_challenge = any(
                     token in last_error.lower()
                     for token in [
                         "đăng nhập để xác nhận bạn không phải là robot",
                         "sign in to confirm you’re not a bot",
                         "sign in to confirm you're not a bot",
-                        "http error 429",
-                        "too many requests",
+                        "botguard",
                     ]
                 )
-                if is_yt_rate_limit:
+                if is_yt_rate_limit or is_yt_bot_challenge:
                     consecutive_bot_check_errors += 1
+                    error_label = "HTTP 429 rate limit" if is_yt_rate_limit else "BotGuard/session challenge"
                     logger.warning(
-                        "Phát hiện cảnh báo giới hạn rate limit YouTube (%d/2): %s",
+                        "Phát hiện %s YouTube (%d/2): %s",
+                        error_label,
                         consecutive_bot_check_errors,
                         last_error,
                     )
@@ -4599,31 +4925,32 @@ def _run_schedule_ahead_worker(
                         db.update_fb_crossposter_queue_item(item["id"], {
                             "status": "pending",
                             "can_resume": 1,
-                            "error_message": f"Tạm hoãn do YouTube rate limit: {last_error}",
+                            "error_message": f"Tạm hoãn do YouTube {error_label}: {last_error}",
                         })
                     except Exception:
                         pass
 
                     if consecutive_bot_check_errors >= 2:
                         logger.error(
-                            "CIRCUIT BREAKER KÍCH HOẠT: YouTube áp dụng giới hạn tải theo giờ. "
+                            "CIRCUIT BREAKER KÍCH HOẠT: YouTube lặp lại %s. "
                             "Dừng batch an toàn để bảo vệ hàng đợi. Đã hoàn thành %d/%d video.",
+                            error_label,
                             completed_count,
                             len(items),
                         )
                         break_msg = (
-                            f"YouTube tạm khóa lưu lượng theo giờ (Hourly Rate Limit). "
+                            f"YouTube lặp lại {error_label}. "
                             f"Hệ thống tự động ngắt mạch bảo vệ hàng đợi (Đã hoàn tất {completed_count}/{len(items)} video)."
                         )
                         with _schedule_ahead_lock:
-                            _schedule_ahead_tasks[task_id]["status"] = "completed" if completed_count > 0 else "error"
+                            _schedule_ahead_tasks[task_id]["status"] = "error"
                             _schedule_ahead_tasks[task_id]["message"] = break_msg
                         try:
                             db.update_system_job(
                                 sys_job_id,
-                                status="completed" if completed_count > 0 else "failed",
+                                status="failed",
                                 progress=break_msg,
-                                error=last_error if completed_count == 0 else "",
+                                error=last_error,
                                 finished_at=db.utc_now(),
                             )
                         except Exception:
@@ -4634,10 +4961,17 @@ def _run_schedule_ahead_worker(
                 _schedule_ahead_tasks[task_id]["completed_count"] = completed_count
                 _schedule_ahead_tasks[task_id]["progress_percent"] = round(((idx + 1) / len(items)) * 100, 1)
 
+            if fatal_configuration_error:
+                break
+
             # Cooldown pause between consecutive videos to allow Meta ingest pipeline and YouTube rate limit window to settle
             if idx < len(items) - 1:
                 # Deep Rest: after every 7 consecutive successful downloads, pause 8 minutes
-                if consecutive_successful_downloads > 0 and consecutive_successful_downloads % 7 == 0:
+                if (
+                    item_succeeded
+                    and consecutive_successful_downloads > 0
+                    and consecutive_successful_downloads % 7 == 0
+                ):
                     deep_rest_seconds = 480
                     with _schedule_ahead_lock:
                         _schedule_ahead_tasks[task_id]["phase"] = "deep_rest"
@@ -4674,7 +5008,13 @@ def _run_schedule_ahead_worker(
                     try:
                         db.update_system_job(
                             sys_job_id,
-                            progress=f"[{idx + 1}/{len(items)}] Hoàn tất. Đang nghỉ {cooldown_seconds}s trước video tiếp theo...",
+                            progress=(
+                                f"[{idx + 1}/{len(items)}] Hoàn tất. "
+                                f"Đang nghỉ {cooldown_seconds}s trước video tiếp theo..."
+                                if item_succeeded
+                                else f"[{idx + 1}/{len(items)}] Lỗi: {last_error}. "
+                                f"Đang nghỉ {cooldown_seconds}s trước video tiếp theo..."
+                            ),
                         )
                     except Exception:
                         pass
@@ -4692,8 +5032,11 @@ def _run_schedule_ahead_worker(
             msg = f"Lỗi: Không thể tải/đăng video nào ({last_error or 'Lỗi kết nối Facebook'})"
             task_status = "error"
         elif completed_count < len(items):
-            msg = f"Đã hoàn thành {completed_count}/{len(items)} video ({len(items) - completed_count} video lỗi: {last_error})"
-            task_status = "completed"
+            msg = (
+                f"Hoàn thành một phần: {completed_count}/{len(items)} video đã lên lịch; "
+                f"{len(items) - completed_count} video chưa hoàn tất ({last_error})"
+            )
+            task_status = "partial"
         else:
             msg = f"Đã hoàn thành đặt lịch trước cho {completed_count}/{len(items)} video lên Meta Cloud ({days_ahead} ngày)"
             task_status = "completed"
@@ -4704,9 +5047,9 @@ def _run_schedule_ahead_worker(
         try:
             db.update_system_job(
                 sys_job_id,
-                status=task_status if task_status == "completed" else "failed",
+                status="completed" if task_status in {"completed", "partial"} else "failed",
                 progress=msg,
-                error=last_error if task_status == "error" else "",
+                error=last_error if task_status in {"error", "partial"} else "",
                 finished_at=db.utc_now(),
             )
         except Exception:
@@ -4733,6 +5076,7 @@ def start_schedule_ahead_batch(
     target_page_id: str,
     days_ahead: int,
     existing_sys_job_id: str = "",
+    source_download_mode: str | None = None,
 ) -> dict[str, Any]:
     """Start background sequential batch upload to Meta Cloud for N days ahead."""
     if days_ahead < 1 or days_ahead > META_MAX_SCHEDULE_AHEAD_DAYS:
@@ -4745,6 +5089,14 @@ def start_schedule_ahead_batch(
         raise ValueError("Chưa cấu hình Page Access Token cho Fanpage này. Vui lòng nhập Access Token, bấm [Kiểm tra] -> [Lưu Cấu Hình] trước khi đặt lịch.")
     if not settings.get("target_fb_page_id") and not target_page_id:
         raise ValueError("Chưa cấu hình Fanpage ID cho chiến dịch này.")
+
+    effective_source_download_mode = normalize_source_download_mode(
+        source_download_mode or settings.get("source_download_mode")
+    )
+    validate_schedule_ahead_source_network(
+        settings,
+        source_download_mode=effective_source_download_mode,
+    )
 
     preflight = sync_meta_calendar_preflight(
         target_page_id,
@@ -4772,6 +5124,7 @@ def start_schedule_ahead_batch(
             "task_id": task_id,
             "page_id": target_page_id,
             "days_ahead": days_ahead,
+            "source_download_mode": effective_source_download_mode,
             "status": "starting",
             "current_index": 0,
             "total_items": 0,
@@ -4799,15 +5152,33 @@ def start_schedule_ahead_batch(
                 job_id=sys_job_id,
                 job_type="fb_crosspost",
                 title=f"Đăng chéo Facebook ({page_name}) - Đặt lịch {days_ahead} ngày",
-                payload={"task_id": task_id, "page_id": target_page_id, "days_ahead": days_ahead},
+                payload={
+                    "task_id": task_id,
+                    "page_id": target_page_id,
+                    "days_ahead": days_ahead,
+                    "source_download_mode": effective_source_download_mode,
+                },
             )
-        db.update_system_job(sys_job_id, status="running", progress="Đang khởi tạo danh sách video...")
+        db.update_system_job(
+            sys_job_id,
+            status="running",
+            progress=(
+                "Đang khởi tạo danh sách video "
+                f"(nguồn: {effective_source_download_mode})..."
+            ),
+        )
     except Exception as exc:
         logger.warning("Could not register fb_crosspost system_job: %s", exc)
 
     worker_thread = threading.Thread(
         target=_run_schedule_ahead_worker,
-        args=(task_id, target_page_id, days_ahead, sys_job_id),
+        args=(
+            task_id,
+            target_page_id,
+            days_ahead,
+            sys_job_id,
+            effective_source_download_mode,
+        ),
         name=f"ScheduleAheadWorker-{target_page_id}",
         daemon=True,
     )

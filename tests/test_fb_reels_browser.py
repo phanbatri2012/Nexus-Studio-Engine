@@ -35,6 +35,15 @@ import nexus_engine.services.database as db
 
 
 class TestFbReelsBrowser(unittest.TestCase):
+    def test_calendar_navigation_selectors_support_vietnamese_ui(self):
+        forward = fb_browser._calendar_navigation_selector(forward=True)
+        backward = fb_browser._calendar_navigation_selector(forward=False)
+
+        self.assertIn('aria-label*="tiếp"', forward)
+        self.assertIn('has-text("Tiếp")', forward)
+        self.assertIn('aria-label*="trước"', backward)
+        self.assertIn('has-text("Trước")', backward)
+
     def test_meta_upload_timeout_scales_with_file_size_and_is_bounded(self):
         self.assertEqual(
             fb_browser._meta_upload_timeout_seconds(0),

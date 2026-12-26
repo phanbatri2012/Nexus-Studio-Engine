@@ -1390,6 +1390,7 @@ def init_db():
             source_channel_id TEXT DEFAULT '',
             source_channel_title TEXT DEFAULT '',
             source_gpm_profile_id TEXT DEFAULT '',
+            source_download_mode TEXT NOT NULL DEFAULT 'youtube_public',
             target_fb_page_id TEXT DEFAULT '',
             target_fb_page_name TEXT DEFAULT '',
             target_gpm_profile_id TEXT DEFAULT '',
@@ -1496,6 +1497,7 @@ def init_db():
         "convert_to_vertical INTEGER DEFAULT 0",
         "default_tags_json TEXT DEFAULT '[]'",
         "upload_mode TEXT DEFAULT 'browser'",
+        "source_download_mode TEXT NOT NULL DEFAULT 'youtube_public'",
         "publication_timezone TEXT NOT NULL DEFAULT 'Asia/Ho_Chi_Minh'",
     ):
         try:
@@ -7256,6 +7258,14 @@ def _load_fb_crossposter_settings(page_id: str | None = None) -> dict:
         data["convert_to_vertical"] = bool(data.get("convert_to_vertical"))
         data["lead_time_minutes"] = int(data.get("lead_time_minutes") or 60)
         data["upload_mode"] = str(data.get("upload_mode") or "browser").strip() or "browser"
+        source_download_mode = str(
+            data.get("source_download_mode") or "youtube_public"
+        ).strip().lower()
+        data["source_download_mode"] = (
+            source_download_mode
+            if source_download_mode in {"youtube_public", "youtube_studio"}
+            else "youtube_public"
+        )
         data["publication_timezone"] = str(
             data.get("publication_timezone") or "Asia/Ho_Chi_Minh"
         ).strip()
@@ -7312,6 +7322,14 @@ def list_all_crossposter_campaigns() -> list[dict]:
             )
             d["convert_to_vertical"] = bool(d.get("convert_to_vertical"))
             d["upload_mode"] = str(d.get("upload_mode") or "browser").strip() or "browser"
+            source_download_mode = str(
+                d.get("source_download_mode") or "youtube_public"
+            ).strip().lower()
+            d["source_download_mode"] = (
+                source_download_mode
+                if source_download_mode in {"youtube_public", "youtube_studio"}
+                else "youtube_public"
+            )
             campaigns.append(d)
         return campaigns
     finally:
@@ -7340,6 +7358,11 @@ def save_fb_crossposter_settings(settings: dict, page_id: str | None = None) -> 
 
         lead_time = int(settings.get("lead_time_minutes") or 60)
         upload_mode = str(settings.get("upload_mode") or "browser").strip() or "browser"
+        source_download_mode = str(
+            settings.get("source_download_mode") or "youtube_public"
+        ).strip().lower()
+        if source_download_mode not in {"youtube_public", "youtube_studio"}:
+            raise ValueError("source_download_mode không hợp lệ")
 
         existing = None
         if target_page_id:
@@ -7376,6 +7399,7 @@ def save_fb_crossposter_settings(settings: dict, page_id: str | None = None) -> 
             settings.get("source_channel_id", ""),
             settings.get("source_channel_title", ""),
             settings.get("source_gpm_profile_id", ""),
+            source_download_mode,
             target_page_id,
             settings.get("target_fb_page_name", ""),
             settings.get("target_gpm_profile_id", ""),
@@ -7404,6 +7428,7 @@ def save_fb_crossposter_settings(settings: dict, page_id: str | None = None) -> 
                     source_channel_id = ?,
                     source_channel_title = ?,
                     source_gpm_profile_id = ?,
+                    source_download_mode = ?,
                     target_fb_page_id = ?,
                     target_fb_page_name = ?,
                     target_gpm_profile_id = ?,
@@ -7430,7 +7455,7 @@ def save_fb_crossposter_settings(settings: dict, page_id: str | None = None) -> 
         else:
             conn.execute("""
                 INSERT INTO fb_crossposter_settings (
-                    source_channel_id, source_channel_title, source_gpm_profile_id,
+                    source_channel_id, source_channel_title, source_gpm_profile_id, source_download_mode,
                     target_fb_page_id, target_fb_page_name, target_gpm_profile_id,
                     target_access_token, target_access_token_encrypted,
                     daily_quota, schedule_times_json, lead_time_minutes, post_template,
@@ -7438,7 +7463,7 @@ def save_fb_crossposter_settings(settings: dict, page_id: str | None = None) -> 
                     auto_sync_interval_hours, auto_sync_fixed_times_json,
                     last_synced_at, auto_publish_enabled, convert_to_vertical,
                     default_tags_json, upload_mode, publication_timezone, updated_at, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, '', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """, (*values, now_iso))
         conn.commit()
     finally:
@@ -8477,7 +8502,7 @@ def recalculate_fb_queue_schedule(
     now_utc: datetime.datetime | None = None,
     max_horizon_days: int = META_MAX_SCHEDULE_AHEAD_DAYS,
 ) -> int:
-    """Recalculate scheduled_publish_time for pending/scheduled items of a specific Fanpage with smart collision prevention."""
+    """Recalculate local and retryable queue items with collision prevention."""
     if daily_quota <= 0 or not times_list:
         return 0
 
@@ -8486,7 +8511,7 @@ def recalculate_fb_queue_schedule(
         conn.execute("BEGIN IMMEDIATE")
         target_pid = (target_page_id or "").strip()
         where_sql = """
-            WHERE status IN ('pending', 'scheduled') 
+            WHERE status IN ('pending', 'scheduled', 'error', 'failed', 'missing')
               AND (fb_post_id IS NULL OR fb_post_id = '')
               AND (upload_video_id IS NULL OR upload_video_id = '')
               AND COALESCE(can_resume, 0) = 0
@@ -8616,7 +8641,7 @@ def recalculate_fb_queue_schedule(
             item_id = row[0]
             conn.execute("""
                 UPDATE fb_crossposter_queue
-                SET scheduled_publish_time = ?, status = 'scheduled', updated_at = ?
+                SET scheduled_publish_time = ?, status = 'scheduled', error_message = '', updated_at = ?
                 WHERE id = ?
             """, (scheduled_ts, utc_now(), item_id))
             updated_count += 1

@@ -12,6 +12,11 @@ import {
 } from './crossPosterCampaign'
 
 const API_BASE = 'http://127.0.0.1:8080'
+const SOURCE_DOWNLOAD_LABELS = {
+  youtube_public: 'YouTube công khai (yt-dlp)',
+  youtube_studio: 'YouTube Studio (GPM Playwright)'
+}
+const canonicalChannelId = (value) => String(value || '').match(/(?:^|\/)(UC[A-Za-z0-9_-]{22})(?:$|[/?#])/)?.[1] || ''
 const FB_STORAGE_KEY = 'NEXUS_FACEBOOK_PAGES'
 const LEGACY_FB_STORAGE_KEY = 'AUTOYT_FACEBOOK_PAGES'
 const META_FAILURE_STATES = new Set(['meta_failed', 'stalled', 'missing'])
@@ -61,6 +66,7 @@ function createDefaultSettings() {
     source_channel_id: '',
     source_channel_title: '',
     source_gpm_profile_id: '',
+    source_download_mode: 'youtube_public',
     target_fb_page_id: '',
     target_fb_page_name: '',
     target_gpm_profile_id: '',
@@ -193,8 +199,9 @@ export default function CrossPoster({ subPath = '', segments = [] } = {}) {
 
   // Batch Cloud Pre-Scheduler State
   const [daysAhead, setDaysAhead] = useState(7)
+  const [batchSourceDownloadMode, setBatchSourceDownloadMode] = useState('')
   const [preScheduleTask, setPreScheduleTask] = useState({
-    status: 'idle', // 'idle' | 'starting' | 'running' | 'completed' | 'canceled' | 'error'
+    status: 'idle', // 'idle' | 'starting' | 'running' | 'completed' | 'partial' | 'canceled' | 'error'
     current_index: 0,
     total_items: 0,
     completed_count: 0,
@@ -251,6 +258,9 @@ export default function CrossPoster({ subPath = '', segments = [] } = {}) {
     gpm_profile_id: '',
     source_channel_id: '',
     source_channel_title: '',
+    source_gpm_profile_id: '',
+    source_download_mode: 'youtube_public',
+    upload_mode: 'browser',
     daily_quota: 2,
     publication_timezone: 'Asia/Ho_Chi_Minh'
   })
@@ -398,7 +408,7 @@ export default function CrossPoster({ subPath = '', segments = [] } = {}) {
       const data = await res.json()
       if (data && data.status) {
         setPreScheduleTask(data)
-        if (data.status === 'completed' || data.status === 'canceled' || data.status === 'error') {
+        if (data.status === 'completed' || data.status === 'partial' || data.status === 'canceled' || data.status === 'error') {
           loadQueue()
         }
       }
@@ -725,8 +735,16 @@ export default function CrossPoster({ subPath = '', segments = [] } = {}) {
       setMessageType('error')
       return
     }
+    const effectiveSourceMode = batchSourceDownloadMode || settings.source_download_mode || 'youtube_public'
+    if (effectiveSourceMode === 'youtube_studio') {
+      if (!canonicalChannelId(settings.source_channel_id) || !settings.source_gpm_profile_id) {
+        setMessage('Chế độ YouTube Studio yêu cầu chọn kênh UC... từ Channel Hub và GPM Profile tương ứng.')
+        setMessageType('error')
+        return
+      }
+    }
     const totalVideos = daysAhead * (settings.daily_quota || 2)
-    if (!window.confirm(`Xác nhận bắt đầu đưa trước ${totalVideos} video (${daysAhead} ngày) lên lịch phát sóng Meta Cloud cho Fanpage này?`)) {
+    if (!window.confirm(`Xác nhận bắt đầu đưa trước ${totalVideos} video (${daysAhead} ngày) lên lịch phát sóng Meta Cloud?\nNguồn tải: ${SOURCE_DOWNLOAD_LABELS[effectiveSourceMode]}`)) {
       return
     }
     try {
@@ -735,13 +753,15 @@ export default function CrossPoster({ subPath = '', segments = [] } = {}) {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           page_id: selectedPageId,
-          days_ahead: daysAhead
+          days_ahead: daysAhead,
+          ...(batchSourceDownloadMode ? { source_download_mode: batchSourceDownloadMode } : {})
         })
       })
       const data = await res.json()
       if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`)
       if (data.task) setPreScheduleTask(data.task)
-      setMessage(`🚀 Đã khởi động tác vụ đưa trước ${daysAhead} ngày video lên Meta Cloud!`)
+      const startedMode = data.task?.source_download_mode || effectiveSourceMode
+      setMessage(`🚀 Đã khởi động tác vụ ${daysAhead} ngày qua ${SOURCE_DOWNLOAD_LABELS[startedMode]}!`)
       setMessageType('success')
     } catch (err) {
       setMessage(`Lỗi khởi động đặt lịch trước: ${err.message}`)
@@ -1009,6 +1029,13 @@ export default function CrossPoster({ subPath = '', segments = [] } = {}) {
       alert('Vui lòng chọn GPM Profile khi chọn chế độ Trình duyệt')
       return
     }
+    const sourceMode = newCampaignForm.source_download_mode || 'youtube_public'
+    if (sourceMode === 'youtube_studio' && (
+      !canonicalChannelId(newCampaignForm.source_channel_id) || !newCampaignForm.source_gpm_profile_id
+    )) {
+      alert('YouTube Studio yêu cầu chọn kênh UC... từ Channel Hub có GPM Profile tương ứng')
+      return
+    }
     try {
       const res = await fetch(`${API_BASE}/api/fb-crossposter/settings?page_id=${encodeURIComponent(newCampaignForm.page_id)}`, {
         method: 'POST',
@@ -1020,6 +1047,8 @@ export default function CrossPoster({ subPath = '', segments = [] } = {}) {
           target_gpm_profile_id: newCampaignForm.gpm_profile_id,
           source_channel_id: newCampaignForm.source_channel_id,
           source_channel_title: newCampaignForm.source_channel_title,
+          source_gpm_profile_id: newCampaignForm.source_gpm_profile_id,
+          source_download_mode: sourceMode,
           upload_mode: mode,
           publication_timezone: newCampaignForm.publication_timezone || 'Asia/Ho_Chi_Minh',
           daily_quota: newCampaignForm.daily_quota || 2,
@@ -1265,17 +1294,30 @@ export default function CrossPoster({ subPath = '', segments = [] } = {}) {
           {/* Source YouTube Channel */}
           <div className="fb-form-group">
             <label>
-              <span>1. Kênh YouTube Nguồn (Công khai)</span>
+              <span>1. Kênh YouTube Nguồn</span>
               {settings.source_gpm_profile_id ? (
                 <span className="badge-network badge-gpm" title={`Đang định tuyến qua Proxy của Profile GPM: ${settings.source_gpm_profile_id}`}>
                   🔒 GPM Proxy ({settings.source_gpm_profile_id})
                 </span>
               ) : (
-                <span className="badge-network badge-local" title="Đang tải video trực tiếp qua mạng Local của máy tính (Direct IP)">
-                  🌐 Direct / Local
+                <span className="badge-network badge-local" title="Nguồn tải bắt buộc có GPM Profile và proxy riêng">
+                  ⚠️ Chưa chọn GPM Proxy
                 </span>
               )}
             </label>
+            <select
+              className="fb-select"
+              value={settings.source_download_mode || 'youtube_public'}
+              onChange={(e) => setSettings(prev => ({ ...prev, source_download_mode: e.target.value }))}
+            >
+              <option value="youtube_public">YouTube công khai (yt-dlp qua proxy GPM)</option>
+              <option value="youtube_studio">YouTube Studio (kênh sở hữu, GPM Playwright)</option>
+            </select>
+            {settings.source_download_mode === 'youtube_studio' && (
+              <small style={{ color: '#fbbf24' }}>
+                Studio chỉ tải video thuộc đúng kênh đăng nhập; MP4 chính thức có chất lượng 720p hoặc 360p.
+              </small>
+            )}
             {youtubeChannels.length > 0 && (
               <select
                 className="fb-select"
@@ -1295,6 +1337,7 @@ export default function CrossPoster({ subPath = '', segments = [] } = {}) {
               className="fb-input"
               placeholder="Hoặc dán URL kênh YouTube: https://www.youtube.com/@ChannelName"
               value={settings.source_channel_id}
+              disabled={settings.source_download_mode === 'youtube_studio'}
               onChange={(e) => setSettings(prev => ({ ...prev, source_channel_id: e.target.value }))}
             />
             <div className="fb-proxy-selector" style={{ marginTop: '6px', display: 'flex', alignItems: 'center', gap: '8px' }}>
@@ -1305,7 +1348,7 @@ export default function CrossPoster({ subPath = '', segments = [] } = {}) {
                 value={settings.source_gpm_profile_id || ''}
                 onChange={(e) => setSettings(prev => ({ ...prev, source_gpm_profile_id: e.target.value }))}
               >
-                <option value="">🌐 Trực tiếp (Direct Local IP - Không Proxy)</option>
+                <option value="">-- Chọn GPM Profile có proxy riêng --</option>
                 {Array.isArray(gpmProfiles) && gpmProfiles.map(p => (
                   <option key={p.id} value={p.id}>
                     🔒 [GPM] {p.name || p.id} {p.raw_proxy ? `(${p.raw_proxy})` : ''}
@@ -1494,6 +1537,18 @@ export default function CrossPoster({ subPath = '', segments = [] } = {}) {
             <span style={{ fontSize: '0.88rem', color: '#cbd5e1', fontWeight: '600' }}>ngày</span>
           </div>
 
+          <select
+            className="fb-select"
+            value={batchSourceDownloadMode}
+            disabled={preScheduleTask.status === 'running' || preScheduleTask.status === 'starting'}
+            onChange={(e) => setBatchSourceDownloadMode(e.target.value)}
+            title="Chỉ áp dụng cho job này, không thay đổi cấu hình Fanpage"
+          >
+            <option value="">Theo cấu hình Fanpage</option>
+            <option value="youtube_public">YouTube công khai</option>
+            <option value="youtube_studio">YouTube Studio</option>
+          </select>
+
           <div style={{ fontSize: '0.86rem', color: '#94a3b8' }}>
             Dự kiến đưa <span style={{ color: '#38bdf8', fontWeight: '700' }}>{daysAhead * (settings.daily_quota || 2)} video</span> tiếp theo lên Meta Cloud Schedule (Quota: {settings.daily_quota || 2} video/ngày).
           </div>
@@ -1512,18 +1567,19 @@ export default function CrossPoster({ subPath = '', segments = [] } = {}) {
         </div>
 
         {/* Live Progress Box */}
-        {(preScheduleTask.status === 'running' || preScheduleTask.status === 'starting' || preScheduleTask.status === 'completed' || preScheduleTask.status === 'canceled' || preScheduleTask.status === 'error') && (
+        {(preScheduleTask.status === 'running' || preScheduleTask.status === 'starting' || preScheduleTask.status === 'completed' || preScheduleTask.status === 'partial' || preScheduleTask.status === 'canceled' || preScheduleTask.status === 'error') && (
           <div className="fb-progress-box">
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: '0.84rem' }}>
               <span style={{
-                color: preScheduleTask.status === 'error' ? '#fca5a5' : '#f8fafc',
+                color: preScheduleTask.status === 'error' ? '#fca5a5' : preScheduleTask.status === 'partial' ? '#fde68a' : '#f8fafc',
                 fontWeight: '600'
               }}>
                 {preScheduleTask.status === 'running'
                   ? `⏳ Đang xử lý video ${preScheduleTask.current_index}/${preScheduleTask.total_items}: "${preScheduleTask.current_video_title}"`
                   : (preScheduleTask.message || preScheduleTask.error || 'Trạng thái hoàn tất')}
+                {' · Nguồn: '}{SOURCE_DOWNLOAD_LABELS[preScheduleTask.source_download_mode || settings.source_download_mode || 'youtube_public']}
               </span>
-              <span style={{ color: preScheduleTask.status === 'error' ? '#f87171' : '#38bdf8', fontWeight: '700' }}>
+              <span style={{ color: preScheduleTask.status === 'error' ? '#f87171' : preScheduleTask.status === 'partial' ? '#facc15' : '#38bdf8', fontWeight: '700' }}>
                 {preScheduleTask.progress_percent || 0}%
               </span>
             </div>
@@ -1537,7 +1593,7 @@ export default function CrossPoster({ subPath = '', segments = [] } = {}) {
                 className="fb-progress-bar-fill"
                 style={{
                   width: `${preScheduleTask.progress_percent || 0}%`,
-                  background: preScheduleTask.status === 'error' ? '#ef4444' : undefined
+                  background: preScheduleTask.status === 'error' ? '#ef4444' : preScheduleTask.status === 'partial' ? '#eab308' : undefined
                 }}
               ></div>
             </div>
@@ -2286,14 +2342,72 @@ export default function CrossPoster({ subPath = '', segments = [] } = {}) {
               </div>
 
               <div className="fb-form-group">
+                <label>Nguồn tải video</label>
+                <select
+                  className="fb-select"
+                  value={newCampaignForm.source_download_mode || 'youtube_public'}
+                  onChange={(e) => setNewCampaignForm(prev => ({ ...prev, source_download_mode: e.target.value }))}
+                >
+                  <option value="youtube_public">YouTube công khai (yt-dlp qua proxy GPM)</option>
+                  <option value="youtube_studio">YouTube Studio (GPM Playwright)</option>
+                </select>
+                {newCampaignForm.source_download_mode === 'youtube_studio' && (
+                  <small style={{ color: '#fbbf24' }}>
+                    Bắt buộc chọn kênh từ Channel Hub; Studio tải MP4 720p hoặc 360p.
+                  </small>
+                )}
+              </div>
+
+              <div className="fb-form-group">
                 <label>Kênh YouTube Nguồn</label>
+                {youtubeChannels.length > 0 && (
+                  <select
+                    className="fb-select"
+                    value={canonicalChannelId(newCampaignForm.source_channel_id)}
+                    onChange={(e) => {
+                      const found = youtubeChannels.find(channel => channel.channel_id === e.target.value)
+                      if (!found) return
+                      setNewCampaignForm(prev => ({
+                        ...prev,
+                        source_channel_id: `https://www.youtube.com/channel/${found.channel_id}`,
+                        source_channel_title: found.channel_title || found.title || '',
+                        source_gpm_profile_id: found.gpm_profile_id || ''
+                      }))
+                    }}
+                  >
+                    <option value="">-- Chọn kênh từ Channel Hub --</option>
+                    {youtubeChannels.map(channel => (
+                      <option key={channel.id || channel.channel_id} value={channel.channel_id || ''}>
+                        {channel.channel_title || channel.title || channel.channel_id}
+                        {channel.gpm_profile_id ? ` [GPM: ${channel.gpm_profile_id}]` : ' [Chưa có GPM]'}
+                      </option>
+                    ))}
+                  </select>
+                )}
                 <input
                   type="text"
                   className="fb-input"
                   placeholder="https://www.youtube.com/@ChannelName"
                   value={newCampaignForm.source_channel_id}
+                  disabled={newCampaignForm.source_download_mode === 'youtube_studio'}
                   onChange={(e) => setNewCampaignForm(prev => ({ ...prev, source_channel_id: e.target.value }))}
                 />
+              </div>
+
+              <div className="fb-form-group">
+                <label>GPM Profile tải video nguồn (bắt buộc có proxy)</label>
+                <select
+                  className="fb-select"
+                  value={newCampaignForm.source_gpm_profile_id || ''}
+                  onChange={(e) => setNewCampaignForm(prev => ({ ...prev, source_gpm_profile_id: e.target.value }))}
+                >
+                  <option value="">-- Chọn GPM Profile nguồn --</option>
+                  {Array.isArray(gpmProfiles) && gpmProfiles.map(profile => (
+                    <option key={profile.id} value={profile.id}>
+                      {profile.name || profile.id} {profile.raw_proxy ? `(${profile.raw_proxy})` : '(chưa thấy proxy)'}
+                    </option>
+                  ))}
+                </select>
               </div>
 
               <div className="fb-form-group">

@@ -2380,7 +2380,11 @@ async def verify_channel_gpm_studio_login(channel_db_id: int):
             detail=f"Kênh '{channel.get('title')}' chưa được gán GPM Profile.",
         )
     try:
-        result = await gpm_youtube_automation.verify_youtube_login(profile_id)
+        expected_channel_id = str(channel.get("channel_id") or "").strip()
+        result = await gpm_youtube_automation.verify_youtube_login(
+            profile_id,
+            expected_channel_id=expected_channel_id,
+        )
         return {
             "channel_id": channel["id"],
             "channel_title": channel.get("title"),
@@ -9878,6 +9882,7 @@ def _execute_fb_crosspost_job(job: dict) -> None:
                 target_page_id=str(target_page_id),
                 days_ahead=days_ahead,
                 existing_sys_job_id=job["id"],
+                source_download_mode=payload.get("source_download_mode"),
             )
             return
         db.update_system_job(job["id"], status="completed", progress="Không tìm thấy item_id trong payload.")
@@ -9907,6 +9912,7 @@ def _execute_fb_crosspost_job(job: dict) -> None:
                 parent_task_id=task_id,
                 sys_job_id=job["id"],
                 publish_now=publish_now,
+                source_download_mode_override=payload.get("source_download_mode"),
             )
     finally:
         current_job = db.get_system_job(str(job["id"])) or {}
@@ -19719,6 +19725,7 @@ class FBCrossPosterSettingsPayload(BaseModel):
     source_channel_id: str = ""
     source_channel_title: str = ""
     source_gpm_profile_id: str = ""
+    source_download_mode: Literal["youtube_public", "youtube_studio"] = "youtube_public"
     target_fb_page_id: str = ""
     target_fb_page_name: str = ""
     target_gpm_profile_id: str = ""
@@ -19791,6 +19798,9 @@ class FBCrossPosterClearPayload(BaseModel):
 class FBCrossPosterScheduleAheadPayload(BaseModel):
     page_id: str = ""
     days_ahead: int = Field(default=7, ge=1, le=META_MAX_SCHEDULE_AHEAD_DAYS)
+    source_download_mode: Optional[
+        Literal["youtube_public", "youtube_studio"]
+    ] = None
 
 
 @app.get("/api/fb-crossposter/campaigns")
@@ -20469,6 +20479,7 @@ def start_schedule_ahead(payload: FBCrossPosterScheduleAheadPayload):
         task_info = fb_crossposter_service.start_schedule_ahead_batch(
             target_page_id=payload.page_id,
             days_ahead=payload.days_ahead,
+            source_download_mode=payload.source_download_mode,
         )
         return {"success": True, "task": task_info}
     except Exception as exc:

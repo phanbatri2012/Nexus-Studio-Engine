@@ -1,4 +1,4 @@
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -23,17 +23,20 @@ def isolated_fb_jobs_db(tmp_path, monkeypatch):
     return db.get_fb_crossposter_queue(target_page_id="page-ownership")["items"][0]
 
 
-def test_missing_proxy_fails_before_network_open():
+def test_missing_target_proxy_uses_direct_connection_for_meta():
+    response = MagicMock()
+    response.read.return_value = b'{"id":"page-1","name":"Page 1"}'
+    opener = MagicMock()
+    opener.open.return_value.__enter__.return_value = response
     with (
         patch.object(fb_service, "_get_proxy_for_gpm_profile", return_value=None),
-        patch.object(fb_service, "_build_urllib_opener") as build_opener,
+        patch.object(fb_service, "_build_urllib_opener", return_value=opener) as build_opener,
     ):
-        with pytest.raises(fb_service.FBProxyRequiredError) as exc_info:
-            fb_service.test_fb_connection("page-1", "token-1", "profile-1")
+        result = fb_service.test_fb_connection("page-1", "token-1", "profile-1")
 
-    assert exc_info.value.code == "FB_PROXY_REQUIRED"
-    assert exc_info.value.retryable is True
-    build_opener.assert_not_called()
+    assert result["success"] is True
+    assert result["proxy_used"] == "Direct (IP Local)"
+    build_opener.assert_called_once_with(None)
 
 
 def test_enqueue_claim_is_atomic_and_deduplicated(isolated_fb_jobs_db):

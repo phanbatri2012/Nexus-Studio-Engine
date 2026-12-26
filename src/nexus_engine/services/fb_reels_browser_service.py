@@ -1156,6 +1156,23 @@ def _calendar_week_position(
     )
 
 
+def _calendar_navigation_selector(*, forward: bool) -> str:
+    """Return bounded multilingual selectors for Meta Calendar week navigation."""
+    if forward:
+        return (
+            '[aria-label="Right"], [aria-label="Next"], [aria-label*="tiếp" i], '
+            '[role="button"]:has-text("Right"), [role="button"]:has-text("Next"), '
+            '[role="button"]:has-text("Tiếp"), button:has-text("Right"), '
+            'button:has-text("Next"), button:has-text("Tiếp")'
+        )
+    return (
+        '[aria-label="Left"], [aria-label="Previous"], [aria-label*="trước" i], '
+        '[role="button"]:has-text("Left"), [role="button"]:has-text("Previous"), '
+        '[role="button"]:has-text("Trước"), button:has-text("Left"), '
+        'button:has-text("Previous"), button:has-text("Trước")'
+    )
+
+
 def _calendar_cards_to_occupancy(
     cards: list[dict[str, Any]],
     *,
@@ -1332,12 +1349,7 @@ async def read_meta_calendar_occupancy_via_gpm(
             for week_offset in range(max_weeks):
                 if week_offset:
                     next_button = page.locator(
-                        '[aria-label="Right"], [aria-label="Next"], '
-                        '[aria-label*="tiếp"], [role="button"]:has-text("Right"), '
-                        '[role="button"]:has-text("Next"), '
-                        '[role="button"]:has-text("Tiếp"), '
-                        'button:has-text("Right"), button:has-text("Next"), '
-                        'button:has-text("Tiếp")'
+                        _calendar_navigation_selector(forward=True)
                     ).first
                     try:
                         await next_button.wait_for(state="visible", timeout=15000)
@@ -1402,13 +1414,15 @@ async def _verify_calendar_schedule(
         expected.date(),
         datetime.datetime.now(expected.tzinfo).date(),
     )
-    direction = "Right" if week_offset > 0 else "Left"
     for _ in range(abs(week_offset)):
         navigation_button = page.locator(
-            f'[role="button"]:has-text("{direction}"), button:has-text("{direction}")'
+            _calendar_navigation_selector(forward=week_offset > 0)
         ).first
-        if not await navigation_button.is_visible():
-            return {"verified": False, "reason": f"missing_{direction.lower()}_navigation"}
+        try:
+            await navigation_button.wait_for(state="visible", timeout=15000)
+        except Exception:
+            direction = "next" if week_offset > 0 else "previous"
+            return {"verified": False, "reason": f"missing_{direction}_navigation"}
         await navigation_button.click()
         await asyncio.sleep(0.8)
 

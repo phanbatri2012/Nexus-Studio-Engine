@@ -6,6 +6,7 @@ from zoneinfo import ZoneInfo
 
 import pytest
 from fastapi import HTTPException
+from pydantic import ValidationError
 
 from nexus_engine.services import database as db
 from nexus_engine.services import fb_crossposter_service as fb_service
@@ -380,6 +381,54 @@ def test_recalculate_preserves_resumable_item_and_its_slot(isolated_fb_database)
     assert pending["scheduled_publish_time"] > first_slot
 
 
+def test_recalculate_reassigns_retryable_items_away_from_occupied_slot(
+    isolated_fb_database,
+):
+    now_utc = datetime.datetime(2026, 1, 15, tzinfo=datetime.timezone.utc)
+    zone = ZoneInfo("Asia/Ho_Chi_Minh")
+    occupied_slot = int(
+        datetime.datetime(2026, 1, 16, 19, 30, tzinfo=zone).timestamp()
+    )
+    occupied_id = _insert_queue_item("vn", "already-meta", status="meta_scheduled")
+    retry_ids = [
+        _insert_queue_item("vn", f"retry-{status}", status=status)
+        for status in ("error", "failed", "missing")
+    ]
+    conn = sqlite3.connect(db.DB_PATH)
+    conn.execute(
+        """
+        UPDATE fb_crossposter_queue
+        SET scheduled_publish_time = ?, fb_post_id = 'meta-occupied', meta_state = 'scheduled'
+        WHERE id = ?
+        """,
+        (occupied_slot, occupied_id),
+    )
+    conn.executemany(
+        "UPDATE fb_crossposter_queue SET scheduled_publish_time = ?, error_message = 'old collision' WHERE id = ?",
+        [(occupied_slot, item_id) for item_id in retry_ids],
+    )
+    conn.commit()
+    conn.close()
+
+    assigned = db.recalculate_fb_queue_schedule(
+        1,
+        ["19:30"],
+        target_page_id="vn",
+        start_date=datetime.date(2026, 1, 16),
+        timezone_name="Asia/Ho_Chi_Minh",
+        now_utc=now_utc,
+    )
+
+    retry_items = [db.get_fb_crossposter_queue_item(item_id) for item_id in retry_ids]
+    retry_slots = [item["scheduled_publish_time"] for item in retry_items]
+    assert assigned == 3
+    assert all(item["status"] == "scheduled" for item in retry_items)
+    assert occupied_slot not in retry_slots
+    assert len(set(retry_slots)) == 3
+    assert all(item["error_message"] == "" for item in retry_items)
+    assert db.get_fb_crossposter_queue_item(occupied_id)["scheduled_publish_time"] == occupied_slot
+
+
 def test_reset_out_of_window_schedules_preserves_meta_and_checkpoint(
     isolated_fb_database,
 ):
@@ -625,3 +674,11 @@ def test_settings_reject_invalid_iana_timezone(monkeypatch):
         )
     assert exc_info.value.status_code == 422
     assert "Invalid/Timezone" in str(exc_info.value.detail)
+
+
+def test_crossposter_payloads_reject_unknown_source_download_mode():
+    with pytest.raises(ValidationError):
+        main.FBCrossPosterSettingsPayload(source_download_mode="automatic")
+
+    with pytest.raises(ValidationError):
+        main.FBCrossPosterScheduleAheadPayload(source_download_mode="fallback")

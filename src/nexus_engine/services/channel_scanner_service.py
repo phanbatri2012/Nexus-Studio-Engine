@@ -235,17 +235,31 @@ def ensure_profile_automation_ready(
 
 
 @asynccontextmanager
-async def profile_browser_operation(profile_id: str) -> AsyncGenerator[None, None]:
+async def profile_browser_operation(
+    profile_id: str,
+    *,
+    timeout_seconds: float = 120.0,
+) -> AsyncGenerator[None, None]:
     clean_id = str(profile_id or "").strip()
     lock = _get_profile_operation_lock(clean_id)
     acquired = False
+    bounded_timeout = max(1.0, float(timeout_seconds))
+    deadline = asyncio.get_running_loop().time() + bounded_timeout
+    max_iterations = max(1, int(bounded_timeout / 0.1) + 1)
     with _profile_operation_guard:
         _profile_operation_counts[clean_id] = _profile_operation_counts.get(clean_id, 0) + 1
     try:
-        while not acquired:
+        for _attempt in range(max_iterations):
             acquired = lock.acquire(blocking=False)
-            if not acquired:
-                await asyncio.sleep(0.1)
+            if acquired:
+                break
+            if asyncio.get_running_loop().time() >= deadline:
+                break
+            await asyncio.sleep(0.1)
+        if not acquired:
+            raise TimeoutError(
+                f"Hết thời gian chờ khóa GPM Profile '{clean_id}' sau {bounded_timeout:.0f} giây."
+            )
         yield
     finally:
         if acquired:
@@ -685,11 +699,21 @@ async def channel_browser_session(
 ) -> AsyncGenerator[Any, None]:
     """Open a serialized CDP session without closing or restarting the browser."""
     parsed = parse_profile_target(profile_id)
-    async with profile_browser_operation(parsed["id"]):
-        await asyncio.to_thread(
-            ensure_profile_automation_ready,
-            parsed["id"],
-            skip_proxy_check=skip_proxy_check,
+    bounded_timeout = max(1.0, float(timeout_seconds or 120.0))
+    started_at = asyncio.get_running_loop().time()
+    async with profile_browser_operation(
+        parsed["id"],
+        timeout_seconds=bounded_timeout,
+    ):
+        elapsed = asyncio.get_running_loop().time() - started_at
+        remaining = max(1.0, bounded_timeout - elapsed)
+        await asyncio.wait_for(
+            asyncio.to_thread(
+                ensure_profile_automation_ready,
+                parsed["id"],
+                skip_proxy_check=skip_proxy_check,
+            ),
+            timeout=remaining,
         )
         if parsed["type"] == "local":
             async with local_browser_session(
